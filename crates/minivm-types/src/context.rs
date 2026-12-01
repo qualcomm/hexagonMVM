@@ -53,7 +53,11 @@ pub struct ThreadContext {
     pub vmstatus: u8,
     pub base_prio: u8,
     pub tlbidxmask: u8,
-    pub _pad0: u8,
+    /// Nonzero until the registers that exceptions leave alone (GP, UGP,
+    /// M0/M1, CS0/CS1, FRAMELIMIT/FRAMEKEY, CCR, the DMA state) have been
+    /// loaded from this context, which `minivm_context_restore_rte` does
+    /// the first time it resumes it.
+    pub reload: u8,
 
     // VM identity (offset 16)
     pub id: VmId,
@@ -141,7 +145,7 @@ impl ThreadContext {
             vmstatus: 0,
             base_prio: 0,
             tlbidxmask: 0,
-            _pad0: 0,
+            reload: 0,
             id: VmId(0),
             vmblock: 0,
             trapmask: 0,
@@ -221,6 +225,7 @@ mod tests {
         assert_eq!(&ctx.prio as *const _ as usize - base, 10);
         assert_eq!(&ctx.status as *const _ as usize - base, 11);
         assert_eq!(&ctx.vmstatus as *const _ as usize - base, 12);
+        assert_eq!(&ctx.reload as *const _ as usize - base, 15);
         assert_eq!(&ctx.id as *const _ as usize - base, 16);
         assert_eq!(&ctx.vmblock as *const _ as usize - base, 20);
         assert_eq!(&ctx.trapmask as *const _ as usize - base, 24);
@@ -236,6 +241,16 @@ mod tests {
         assert_eq!(&ctx.ssr as *const _ as usize - base, 80);
         assert_eq!(&ctx.ccr as *const _ as usize - base, 84);
         assert_eq!(&ctx.r3130 as *const _ as usize - base, 88);
+        assert_eq!(&ctx.r2928 as *const _ as usize - base, 96);
+        assert_eq!(&ctx.usrp30 as *const _ as usize - base, 120);
+        assert_eq!(&ctx.r0100 as *const _ as usize - base, 128);
+        assert_eq!(&ctx.r0706 as *const _ as usize - base, 168);
+        assert_eq!(&ctx.r0504 as *const _ as usize - base, 176);
+        assert_eq!(&ctx.r0302 as *const _ as usize - base, 184);
+        assert_eq!(&ctx.lc0sa0 as *const _ as usize - base, 192);
+        assert_eq!(&ctx.gpugp as *const _ as usize - base, 200);
+        assert_eq!(&ctx.lc1sa1 as *const _ as usize - base, 208);
+        assert_eq!(&ctx.m1m0 as *const _ as usize - base, 216);
         assert_eq!(&ctx.gelr as *const _ as usize - base, 256);
         assert_eq!(&ctx.gssr as *const _ as usize - base, 260);
         assert_eq!(&ctx.gosp as *const _ as usize - base, 264);
