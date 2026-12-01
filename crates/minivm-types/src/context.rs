@@ -262,6 +262,101 @@ mod tests {
         assert_eq!(&ctx.vwctrl as *const _ as usize - base, 292);
     }
 
+    /// The value of `.equ NAME, value` in an assembly source, if it has one.
+    fn equ(src: &str, name: &str) -> Option<usize> {
+        for line in src.lines() {
+            let Some(rest) = line.trim().strip_prefix(".equ") else {
+                continue;
+            };
+            let (n, v) = rest.split_once(',').unwrap();
+            if n.trim() != name {
+                continue;
+            }
+            let v = v.split("/*").next().unwrap().trim();
+            return Some(match v.strip_prefix("0x") {
+                Some(hex) => usize::from_str_radix(hex, 16).unwrap(),
+                None => v.parse().unwrap(),
+            });
+        }
+        None
+    }
+
+    /// The assembly keeps its own copy of the context offsets and of the
+    /// bits of the status words; they have to stay where the structure and
+    /// `vm` put them.
+    #[test]
+    fn test_assembly_matches_context() {
+        use core::mem::offset_of as off;
+        let entry = include_str!("../../../src/entry.S");
+        let context = include_str!("../../../src/context.S");
+
+        let offsets = [
+            ("CTX_VMSTATUS", off!(ThreadContext, vmstatus)),
+            ("CTX_reload", off!(ThreadContext, reload)),
+            ("CTX_ID", off!(ThreadContext, id)),
+            ("CTX_ELR", off!(ThreadContext, elr)),
+            ("CTX_GEVB", off!(ThreadContext, gevb)),
+            ("CTX_SSR", off!(ThreadContext, ssr)),
+            ("CTX_CCR", off!(ThreadContext, ccr)),
+            ("CTX_r3130", off!(ThreadContext, r3130)),
+            ("CTX_r2928", off!(ThreadContext, r2928)),
+            ("CTX_r1918", off!(ThreadContext, r1918)),
+            ("CTX_r1716", off!(ThreadContext, r1716)),
+            ("CTX_usrp30", off!(ThreadContext, usrp30)),
+            ("CTX_r0100", off!(ThreadContext, r0100)),
+            ("CTX_r1514", off!(ThreadContext, r1514)),
+            ("CTX_r1312", off!(ThreadContext, r1312)),
+            ("CTX_r1110", off!(ThreadContext, r1110)),
+            ("CTX_r0908", off!(ThreadContext, r0908)),
+            ("CTX_r0706", off!(ThreadContext, r0706)),
+            ("CTX_r0504", off!(ThreadContext, r0504)),
+            ("CTX_r0302", off!(ThreadContext, r0302)),
+            ("CTX_lc0sa0", off!(ThreadContext, lc0sa0)),
+            ("CTX_gpugp", off!(ThreadContext, gpugp)),
+            ("CTX_lc1sa1", off!(ThreadContext, lc1sa1)),
+            ("CTX_m1m0", off!(ThreadContext, m1m0)),
+            ("CTX_r2726", off!(ThreadContext, r2726)),
+            ("CTX_r2524", off!(ThreadContext, r2524)),
+            ("CTX_r2322", off!(ThreadContext, r2322)),
+            ("CTX_r2120", off!(ThreadContext, r2120)),
+            ("CTX_GELR", off!(ThreadContext, gelr)),
+            ("CTX_GSSR", off!(ThreadContext, gssr)),
+            ("CTX_GOSP", off!(ThreadContext, gosp)),
+            ("CTX_GBADVA", off!(ThreadContext, gbadva)),
+            ("CTX_cs1cs0", off!(ThreadContext, cs1cs0)),
+            ("CTX_framelimit", off!(ThreadContext, framelimit)),
+            ("CTX_dm0", off!(ThreadContext, dm0)),
+        ];
+        for (name, offset) in offsets {
+            // Each file defines the ones it uses, and between them all.
+            let found = [equ(entry, name), equ(context, name)];
+            assert!(
+                found.iter().any(|v| v.is_some()),
+                "{name} not in the assembly"
+            );
+            for v in found.into_iter().flatten() {
+                assert_eq!(v, offset, "{name}");
+            }
+        }
+        let entry = |name| equ(entry, name).unwrap();
+
+        use crate::regs::Ssr;
+        use crate::vm::{
+            GSSR_IE_BIT, GSSR_UM_BIT, TRAP0_GEVB_OFFSET, VMSTATUS_IE, VMSTATUS_VMWORK, VM_VERSION,
+        };
+        assert_eq!(
+            1usize << entry("VMSTATUS_VMWORK_BIT"),
+            VMSTATUS_VMWORK as usize
+        );
+        assert_eq!(1usize << entry("VMSTATUS_IE_BIT"), VMSTATUS_IE as usize);
+        assert_eq!(entry("SSR_UM_BIT"), Ssr::UM_BIT as usize);
+        assert_eq!(entry("SSR_GM_BIT"), Ssr::GUEST_BIT as usize);
+        assert_eq!(entry("GSSR_UM_BIT"), GSSR_UM_BIT as usize);
+        assert_eq!(entry("GSSR_IE_BIT"), GSSR_IE_BIT as usize);
+        assert_eq!(entry("VM_VERSION"), VM_VERSION as usize);
+        assert_eq!(entry("GEVB_TRAP0"), TRAP0_GEVB_OFFSET as usize);
+    }
+
     #[test]
     fn test_context_zeroed() {
         let ctx = ThreadContext::zeroed();
