@@ -17,7 +17,13 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-env-changed=MINIVM_LOAD_ADDR");
+
     if let Ok(path) = std::env::var("HEXAGON_CLANG_RT") {
         println!("cargo:rustc-link-arg={path}");
+    }
+
+    if let Ok(addr) = std::env::var("MINIVM_LOAD_ADDR") {
+        println!("cargo:rustc-link-arg=--defsym=MINIVM_LOAD_ADDR={addr}");
     }
 }
