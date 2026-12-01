@@ -14,7 +14,11 @@
 //! All of this is guarded by one lock, taken on every entry to the monitor.
 //! The monitor only ever runs inside an exception handler, with the core's
 //! own interrupts blocked, so the lock is never contended by the thread that
-//! holds it.
+//! holds it. The simple traps that `entry.S` handles without entering the
+//! monitor (see there) touch only the virtual CPU's own registers, which
+//! nobody else does while it runs, and take the lock just for the guest's
+//! interrupt enable, which shares a byte with the flag others raise to give
+//! it work.
 //!
 //! The virtual interrupt controller has the semantics the Linux port was
 //! written against. A
@@ -592,6 +596,13 @@ impl Mon {
         if self.cpus[cpu].ie() {
             let intno = self.int_get(cpu)?;
             self.cpus[cpu].vm_event(0, intno, GEVB_INTERRUPT);
+            // The event turned the guest's interrupts off. Any other
+            // interrupt that is ready keeps the flag up: the assembly
+            // fast paths for vmsetie and vmrte turn interrupts on without
+            // looking at the interrupt state when the flag is down.
+            if self.int_peek(cpu).is_some() {
+                self.cpus[cpu].ctx.vmstatus |= VMSTATUS_VMWORK;
+            }
             Some(intno)
         } else {
             self.int_peek(cpu)

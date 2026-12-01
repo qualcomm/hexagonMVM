@@ -58,6 +58,16 @@ device interrupts are posted to a virtual interrupt controller. A thread
 that must notice something is sent core interrupt 0, which is steered to it
 with `iassignw`. One lock guards all monitor state.
 
+Every event enters through `src/entry.S`. The common simple ones are
+finished there, in a few packets with only the registers they need saved
+(`vmversion`, `vmrte`, `vmsetvec`, `vmsetie`, `vmgetie`, `vmyield`,
+`vmvpid`, `vmsetregs`, `vmgetregs`, `vmpmuconfig`, and a guest's `trap0`,
+which is forwarded to it as an event), and hand over to the Rust handlers in
+`src/traps.rs` whenever a case is not plain. The rest are saved in full and
+handled in Rust. Control registers the monitor never changes (`GP`, `UGP`,
+`M0`/`M1`, `CS0`/`CS1`, `FRAMELIMIT`/`FRAMEKEY`, `CCR`, DMA state) are left
+in the hardware thread and loaded only when a virtual CPU first runs.
+
 At reset minivm invalidates the caches and turns the L1 caches on, unless
 the loader left them on, in which case they may hold its writes and are
 left alone. It then sizes the L2 from the config table and makes it

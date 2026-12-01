@@ -54,6 +54,15 @@ pub extern "C" fn minivm_trap1(ctx: *mut ThreadContext) {
     });
 }
 
+/// The virtual instructions.
+///
+/// The simple, frequent ones (0 vmversion, 1 vmrte, 2 vmsetvec, 3 vmsetie,
+/// 4 vmgetie, 17 vmyield, 20 vmvpid, 21 vmsetregs, 22 vmgetregs, 25
+/// vmpmuconfig) and a guest's trap0 events are also handled in entry.S,
+/// before the context is saved and without coming here. They do exactly what
+/// the arms below do, and hand over to this code whenever the case is not
+/// plain (interrupt work pending, no event vector); change one, change the
+/// other.
 fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
     let (r0, r1, r2, r3) = {
         let c = &m.cpus[cpu];
@@ -368,6 +377,10 @@ fn hwconfig(m: &mut Mon, cpu: usize) -> u32 {
     }
 }
 
+/// `trap0`. A guest's `trap0` is forwarded to it as an event, which entry.S
+/// does by itself unless the guest has no event vector, the call is the
+/// hardware configuration one (trap 31), or it did not come from a virtual
+/// CPU at all; those come here.
 #[no_mangle]
 pub extern "C" fn minivm_trap0(ctx: *mut ThreadContext) {
     let cpu = arch::htid();
