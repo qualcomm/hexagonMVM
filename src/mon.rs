@@ -40,6 +40,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const MAX_HT: usize = 16;
 /// Interrupts 0..16 are private to each virtual CPU; the rest are shared.
 pub const PERCPU_INTS: u32 = 16;
+/// SSR bits that give the guest the cycle counters and the PMU: the
+/// `guest-counters` feature, for measuring.
+const GUEST_COUNTERS: u32 = if cfg!(feature = "guest-counters") {
+    (1 << Ssr::CE_BIT) | (1 << Ssr::PE_BIT)
+} else {
+    0
+};
+
 /// Shared interrupts: 288 device lines and 32 more.
 pub const SHARED_INTS: u32 = 320;
 const SH_WORDS: usize = (SHARED_INTS as usize) / 32;
@@ -723,7 +731,8 @@ impl Mon {
             | (1 << Ssr::EX_BIT)
             | (1 << Ssr::UM_BIT)
             | (1 << Ssr::GUEST_BIT)
-            | (1 << Ssr::IE_BIT);
+            | (1 << Ssr::IE_BIT)
+            | GUEST_COUNTERS;
         c.ctx.usrp30 = (init.usr as u64) << 32;
         c.ctx.ccr = init.ccr;
         c.ctx.gevb = init.gevb;
