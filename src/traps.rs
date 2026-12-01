@@ -36,7 +36,7 @@ fn guest_event(ctx: *mut ThreadContext, what: &[u8], f: impl FnOnce(&mut Mon, us
         let (ssr, elr) = unsafe { ((*ctx).ssr, (*ctx).elr) };
         crate::fatal(what, ssr, elr);
     }
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     f(&mut m, cpu);
     m.leave(cpu);
 }
@@ -175,6 +175,7 @@ fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
 
 /// `vmstart`: a new virtual CPU at `pc`, sharing the caller's address space
 /// and event vector. Returns its id, or -1.
+#[inline(never)]
 fn start(m: &mut Mon, me: usize, pc: u32, sp: u32) -> u32 {
     if pc & 3 != 0 || sp & 7 != 0 {
         return !0;
@@ -213,6 +214,7 @@ fn start(m: &mut Mon, me: usize, pc: u32, sp: u32) -> u32 {
 
 /// `vmstop`: the calling virtual CPU is done. When the last one goes, so
 /// does the machine.
+#[inline(never)]
 fn stop(m: &mut Mon, cpu: usize, status: u32) {
     let asid = Ssr::new(m.cpus[cpu].ctx.ssr).asid() as u32;
     m.asids.dec(asid);
@@ -227,6 +229,7 @@ fn stop(m: &mut Mon, cpu: usize, status: u32) {
 
 /// `vmnewmap`: switch the calling virtual CPU to another address space.
 /// For a varadix map, `extra` is the width of the virtual page number.
+#[inline(never)]
 fn newmap(m: &mut Mon, cpu: usize, ptb: u32, ty: u32, invalidate: bool, extra: u32) -> u32 {
     let Some(ty) = u8::try_from(ty).ok().and_then(TranslationType::from_raw) else {
         return !0;
@@ -260,6 +263,7 @@ fn newmap(m: &mut Mon, cpu: usize, ptb: u32, ty: u32, invalidate: bool, extra: u
 
 /// `vmclrmap`: the guest changed the translations of the `bytes` bytes
 /// at `va`.
+#[inline(never)]
 fn clrmap(m: &mut Mon, cpu: usize, va: u32, bytes: u32) {
     let pages = minivm_mem::tlb_fill::pages_spanned(va, bytes);
     if pages == 0 {
@@ -280,6 +284,7 @@ fn clrmap(m: &mut Mon, cpu: usize, va: u32, bytes: u32) {
 }
 
 /// `vmgetinfo`. The codes are those of `minivm_types::info::InfoType`.
+#[inline(never)]
 fn info(m: &Mon, code: u32) -> u32 {
     let p = &m.plat;
     match code {
@@ -329,6 +334,7 @@ fn info(m: &Mon, code: u32) -> u32 {
 }
 
 /// `trap0(#31)`, the hardware configuration call the Linux port makes.
+#[inline(never)]
 fn hwconfig(m: &mut Mon, cpu: usize) -> u32 {
     const EXTBITS: u32 = 3;
     const VLENGTH: u32 = 4;
@@ -370,7 +376,7 @@ pub extern "C" fn minivm_trap0(ctx: *mut ThreadContext) {
         // already done the work.
         return;
     }
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     let trapno = m.cpus[cpu].ctx.ssr & 0xff;
     if trapno == 31 && m.cpus[cpu].guest_kernel() {
         let ret = hwconfig(&mut m, cpu);
@@ -526,7 +532,7 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
 pub extern "C" fn minivm_interrupt(ctx: *mut ThreadContext) {
     let cpu = arch::htid();
     let core_int = unsafe { (*ctx).ssr } & 0x1f;
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     hwint::interrupt(&mut m, cpu, core_int);
     m.leave(cpu);
 }

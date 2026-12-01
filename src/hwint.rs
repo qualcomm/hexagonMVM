@@ -177,6 +177,7 @@ impl Mon {
     }
 
     /// `vmtimerop`. Times cross the interface in nanoseconds.
+    #[inline(never)]
     pub fn timerop(&mut self, cpu: usize, op: u32, arg: u64) -> u64 {
         const FOREVER: u64 = !0;
         match op {

@@ -36,10 +36,6 @@ use crate::discovery::Platform;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Hardware threads the monitor has room for.
-pub const MAX_HT: usize = 16;
-/// Interrupts 0..16 are private to each virtual CPU; the rest are shared.
-pub const PERCPU_INTS: u32 = 16;
 /// SSR bits that give the guest the cycle counters and the PMU: the
 /// `guest-counters` feature, for measuring.
 const GUEST_COUNTERS: u32 = if cfg!(feature = "guest-counters") {
@@ -48,6 +44,10 @@ const GUEST_COUNTERS: u32 = if cfg!(feature = "guest-counters") {
     0
 };
 
+/// Hardware threads the monitor has room for.
+pub const MAX_HT: usize = 16;
+/// Interrupts 0..16 are private to each virtual CPU; the rest are shared.
+pub const PERCPU_INTS: u32 = 16;
 /// Shared interrupts: 288 device lines and 32 more.
 pub const SHARED_INTS: u32 = 320;
 const SH_WORDS: usize = (SHARED_INTS as usize) / 32;
@@ -265,9 +265,12 @@ pub struct Mon {
 }
 
 static mut MON: Mon = Mon::new();
-/// Hardware threads currently owning the kernel lock. There can only be one;
-/// the bitmap lets fatal shutdown distinguish locked and unlocked callers.
-static LOCK_OWNER: AtomicU32 = AtomicU32::new(0);
+/// The hardware thread that owns the kernel lock through `lock`, or
+/// `NO_OWNER`. Only the owner writes it, while it holds the lock, so plain
+/// loads and stores do; it lets fatal shutdown tell locked and unlocked
+/// callers apart.
+static LOCK_OWNER: AtomicU32 = AtomicU32::new(NO_OWNER);
+const NO_OWNER: u32 = !0;
 
 /// SYSCFG.K0LOCK: some thread holds the kernel lock.
 const SYSCFG_K0LOCK: u32 = 1 << 12;
@@ -282,23 +285,30 @@ const LOCK_SPINS: u32 = 100;
 /// than hardware threads let the waiters take the host CPU from the thread
 /// holding the lock: Linux made no progress on 4 host cores.
 pub fn lock() -> MonGuard {
+    lock_for(arch::htid())
+}
+
+/// `lock` for a caller that knows which hardware thread it is.
+#[inline(always)]
+pub fn lock_for(cpu: usize) -> MonGuard {
     // A short wait is cheaper spent watching for the lock to come free: on
     // QEMU a thread that stalls in `k0lock` is put to sleep and woken, which
     // made Linux boot twice as slowly with a host core per thread. Kept
-    // short, so that waiters still give way on a host with few cores.
-    for _ in 0..LOCK_SPINS {
-        if arch::syscfg() & SYSCFG_K0LOCK == 0 {
-            break;
+    // short, so that waiters still give way on a host with few cores. The
+    // lock is free most of the time, so look once before setting up a loop.
+    if arch::syscfg() & SYSCFG_K0LOCK != 0 {
+        for _ in 0..LOCK_SPINS {
+            if arch::syscfg() & SYSCFG_K0LOCK == 0 {
+                break;
+            }
         }
     }
     // Not `nomem`: this orders every access to the monitor's state.
     unsafe { core::arch::asm!("k0lock", options(nostack)) };
-    let cpu = arch::htid();
-    LOCK_OWNER.fetch_or(1 << cpu, Ordering::Release);
+    LOCK_OWNER.store(cpu as u32, Ordering::Relaxed);
     // Safety: the lock is held, and handlers do not nest.
     MonGuard {
         mon: core::ptr::addr_of_mut!(MON),
-        cpu,
         held: true,
     }
 }
@@ -306,7 +316,6 @@ pub fn lock() -> MonGuard {
 /// The monitor state, for as long as the guard holds the monitor lock.
 pub struct MonGuard {
     mon: *mut Mon,
-    cpu: usize,
     held: bool,
 }
 
@@ -329,7 +338,7 @@ impl DerefMut for MonGuard {
 impl MonGuard {
     fn release(&mut self) {
         if self.held {
-            LOCK_OWNER.fetch_and(!(1 << self.cpu), Ordering::Release);
+            LOCK_OWNER.store(NO_OWNER, Ordering::Relaxed);
             unsafe { core::arch::asm!("k0unlock", options(nostack)) };
             self.held = false;
         }
@@ -374,10 +383,10 @@ pub fn is_vcpu_ctx(cpu: usize, ctx: *const ThreadContext) -> bool {
 /// it holds the lock.
 pub fn abandon(code: u32) -> ! {
     let cpu = arch::htid();
-    if LOCK_OWNER.load(Ordering::Acquire) & (1 << cpu) != 0 {
+    if LOCK_OWNER.load(Ordering::Relaxed) == cpu as u32 {
         let m = unsafe { &mut *core::ptr::addr_of_mut!(MON) };
         m.begin_shutdown(cpu, code);
-        LOCK_OWNER.fetch_and(!(1 << cpu), Ordering::Release);
+        LOCK_OWNER.store(NO_OWNER, Ordering::Relaxed);
         unsafe { core::arch::asm!("k0unlock", options(nostack)) };
     } else {
         let mut m = lock();
@@ -592,11 +601,17 @@ impl Mon {
     /// Look at interrupts if someone flagged work for this virtual CPU. The
     /// flag stays up while guest interrupts are off, so that it is still
     /// there when the guest turns them on or waits..
+    #[inline(always)]
     pub fn do_work(&mut self, cpu: usize) -> Option<u32> {
-        let c = &mut self.cpus[cpu];
-        if !c.work() {
+        if !self.cpus[cpu].work() {
             return None;
         }
+        self.take_work(cpu)
+    }
+
+    #[inline(never)]
+    fn take_work(&mut self, cpu: usize) -> Option<u32> {
+        let c = &mut self.cpus[cpu];
         if c.ie() {
             c.ctx.vmstatus &= !VMSTATUS_VMWORK;
         }
@@ -621,6 +636,7 @@ impl Mon {
     }
 
     /// `vmintop`.
+    #[inline(never)]
     pub fn intop(&mut self, me: usize, op: u32, intno: u32, arg: u32) -> i32 {
         let Some(op) = u8::try_from(op).ok().and_then(IntOp::from_raw) else {
             return -1;
