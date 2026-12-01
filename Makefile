@@ -32,10 +32,12 @@ GUEST_CFLAGS := --no-default-config --target=hexagon -mcpu=hexagonv73 -nostdlib 
 	clean-guest-tests deps check unit-tests
 
 minivm:
-	$(CARGO_BUILD) --release
+	$(if $(MINIVM_LOAD_ADDR),MINIVM_LOAD_ADDR=$(MINIVM_LOAD_ADDR)) \
+		$(CARGO_BUILD) --release
 
 minivm-debug:
-	$(CARGO_BUILD)
+	$(if $(MINIVM_LOAD_ADDR),MINIVM_LOAD_ADDR=$(MINIVM_LOAD_ADDR)) \
+		$(CARGO_BUILD)
 
 guest-tests: $(addprefix $(BUILD_DIR)/, $(addsuffix .pass, $(GUEST_TESTS) $(HVM_TESTS)))
 	@echo "All guest tests passed."

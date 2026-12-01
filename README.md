@@ -46,9 +46,10 @@ What it does not do:
 
 The machine starts minivm as firmware, with a device tree pointer in r1:r0
 and the guest already loaded. minivm is linked at `0xff000000` and finds out
-at run time where it was loaded, so the same image runs wherever the machine
-has RAM for it (its ELF load address is `0x88f00000`, which suits the
-QCS6490 CDSP machine).
+at run time where it was loaded. Its ELF load address defaults to
+`0x88f00000`, which suits the QCS6490 CDSP machine; pass
+`MINIVM_LOAD_ADDR=<address>` to `make minivm` to use another machine's
+firmware location.
 
 Each virtual CPU is pinned to one hardware thread for life. A thread with
 nothing to run waits in an idle loop. The guest's interrupt enable is

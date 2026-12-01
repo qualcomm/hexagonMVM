@@ -18,7 +18,7 @@
  */
 
 MINIVM_LINK_ADDR = 0xff000000;
-MINIVM_LOAD_ADDR = 0x88f00000;
+MINIVM_LOAD_ADDR = DEFINED(MINIVM_LOAD_ADDR) ? MINIVM_LOAD_ADDR : 0x88f00000;
 MINIVM_IMAGE_SIZE = 0x100000;
 
 /* The machine enters firmware at its physical address, with the MMU off. */
@@ -27,7 +27,7 @@ ENTRY(_start_phys)
 MEMORY
 {
     KERNEL (rwx) : ORIGIN = 0xff000000, LENGTH = 0x100000
-    LOAD   (rwx) : ORIGIN = 0x88f00000, LENGTH = 0x100000
+    LOAD   (rwx) : ORIGIN = MINIVM_LOAD_ADDR, LENGTH = 0x100000
 }
 
 SECTIONS
