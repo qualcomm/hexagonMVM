@@ -229,6 +229,43 @@ qemu-system-hexagon -M virt -bios none -nographic \
 `-bios none` keeps QEMU from loading its bundled firmware. The machine
 needs RAM at minivm's load address, which the default 4G provides.
 
+### Trap latency
+
+`tests/bench/trap_bench.c` is a guest that times a virtual instruction by
+executing it 256 times back to back between two reads of the core's pcycle
+counter. The same source also builds as a guest of hexagon-hypervisor, which
+makes the numbers comparable. Both run on hexagon-sim with `--timing`, which
+models the pipeline and the caches; it is slow (a couple of minutes).
+
+```bash
+export HEXAGON_TOOLS=/opt/Hexagon_SDK/6.7.0.0/tools/HEXAGON_Tools/21.0.04/Tools
+make trap-bench                                   # minivm
+H2_DIR=../hexagon-hypervisor tests/bench/h2.sh    # hexagon-hypervisor
+```
+
+minivm is built with the `guest-counters` feature for this (it sets SSR.CE
+and SSR.PE, so that a guest can read the counters, as hexagon-hypervisor's
+can). Average pcycles per call, trap and return, hexagon-sim v81 `--timing`
+(`trap0evt` is a `trap0` taken as an event and its handler returning with
+`vmrte`; `vmsetie` is the mean of one disable and one enable):
+
+| Operation | hexagon-hypervisor | minivm before | minivm |
+|-----------|-------------------:|--------------:|-------:|
+| `vmversion` | 97 | 365 | 58 |
+| `vmgetie` | 99 | 365 | 61 |
+| `vmsetie` | 146 | 460 | 81 |
+| `vmvpid` | 97 | 367 | 59 |
+| `trap0evt` | 272 | 875 | 134 |
+| `vmsetvec` | 118 | 371 | 64 |
+| `vmyield` | 115 | 364 | 58 |
+| `vmgetregs` | 98 | 365 | 61 |
+| `vmintop` (no-op) | 137 | 384 | 235 |
+| `vmgetinfo` | 129 | 388 | 232 |
+
+The ones that take the general path (`vmintop`, `vmgetinfo`, and the rest
+not listed above) do real work in Rust under the monitor lock, and still
+cost more than hexagon-hypervisor's.
+
 ### Host unit tests
 
 ```bash

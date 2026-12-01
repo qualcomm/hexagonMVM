@@ -29,7 +29,7 @@ GUEST_CFLAGS := --no-default-config --target=hexagon -mcpu=hexagonv73 -nostdlib 
 	-fuse-ld=lld -T tests/guest.ld
 
 .PHONY: minivm minivm-debug guest-tests sim-guest-tests linux-boot \
-	clean-guest-tests deps check unit-tests
+	clean-guest-tests deps check unit-tests trap-bench
 
 minivm:
 	$(if $(MINIVM_LOAD_ADDR),MINIVM_LOAD_ADDR=$(MINIVM_LOAD_ADDR)) \
@@ -112,6 +112,30 @@ $(BUILD_DIR)/%.simpass: $(BUILD_DIR)/%.sim.elf $(BUILD_DIR)/q6ss.cfg
 		echo "  FAIL $* (status $$rc, see $(BUILD_DIR)/$*.sim.log)"; \
 		exit 1; \
 	fi
+
+# Trap latency: tests/bench/trap_bench.c, a guest that times each virtual
+# instruction on the core's pcycle counter, on hexagon-sim's cycle-accurate
+# --timing mode. The guest reads the counter itself, so minivm is built with
+# the guest-counters feature (apart from the normal build, in its own target
+# directory). tests/bench/h2.sh runs the same guest on hexagon-hypervisor.
+TRAP_BENCH_DIR     := target/trap-bench
+TRAP_BENCH_MINIVM  := $(TRAP_BENCH_DIR)/hexagon-unknown-none-elf/release/minivm
+TRAP_BENCH_ARCH    ?= v81
+TRAP_BENCH_SIM     := $(HEXAGON_SIM) -m$(TRAP_BENCH_ARCH) --timing --simulated_returnval \
+	--buspenalty 50 --v2p_translation 1 --subsystem_base 0xfe28 \
+	--cosim_file $(BUILD_DIR)/q6ss.cfg
+
+$(BUILD_DIR)/trap_bench.elf: tests/bench/trap_bench.c $(HVM_RUNTIME) tests/hvm/hvm.h tests/guest.ld | $(BUILD_DIR)
+	$(CLANG) $(GUEST_CFLAGS) -ffreestanding -fno-builtin -O1 -G0 \
+		-o $@ $(HVM_RUNTIME) $<
+
+trap-bench: $(BUILD_DIR)/trap_bench.bin $(BUILD_DIR)/q6ss.cfg
+	$(CARGO_BUILD) --release --features guest-counters --target-dir $(TRAP_BENCH_DIR)
+	$(PYTHON) scripts/add_segment.py $(TRAP_BENCH_MINIVM) $< 0xa0000000 \
+		$(BUILD_DIR)/trap_bench.sim.elf
+	@script -qfec "$(TRAP_BENCH_SIM) $(BUILD_DIR)/trap_bench.sim.elf" /dev/null \
+		< /dev/null > $(BUILD_DIR)/trap_bench.log 2>&1; \
+	grep -E "^(BENCH|PASS|FAIL)" $(BUILD_DIR)/trap_bench.log
 
 # Boot Linux on the QCS6490 CDSP machine with minivm as firmware, log in on
 # the console, check the CPU count and power off. KERNEL and INITRD are the
