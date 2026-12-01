@@ -38,80 +38,105 @@
 .equ CTX_SSR,      80
 .equ CTX_CCR,      84
 .equ CTX_ELR,      28
+.equ CTX_framelimit, 280
+.equ CTX_reload,   15
+.equ CTX_dm0,     288
 
 	.section .text, "ax", @progbits
 	.globl minivm_context_save
 	.type minivm_context_save, @function
 	.p2align 2
+/*
+ * Save the interrupted context into the ThreadContext in r0 (SGP0 holds
+ * the guest's r0, r31:30 are saved already) and set up the exception
+ * stack.
+ *
+ * Only what the monitor can disturb, or has to look at, is saved. Every
+ * virtual CPU stays on its hardware thread, and the monitor itself never
+ * touches GP, UGP, M0/M1, CS0/CS1, FRAMELIMIT/FRAMEKEY, CCR or the DMA
+ * state, so they keep the guest's values by themselves; they are only
+ * loaded when a virtual CPU starts (minivm_context_restore_full). Control
+ * registers are the slow part, one read to a packet, so each read is paired
+ * with stores of registers that are free to reuse by then.
+ */
 minivm_context_save:
-	memd(r0+#96) = r29:28
-	memd(r0+#104) = r19:18
-	memd(r0+#112) = r17:16
-	memd(r0+#136) = r15:14
-	memd(r0+#144) = r13:12
-	memd(r0+#152) = r11:10
-	memd(r0+#160) = r9:8
-	memd(r0+#168) = r7:6
-	memd(r0+#176) = r5:4
-	memd(r0+#184) = r3:2
-	memd(r0+#224) = r27:26
-	memd(r0+#232) = r25:24
-	memd(r0+#240) = r23:22
-	memd(r0+#248) = r21:20
-	r7 = r0
-	crswap(r0,sgp0)
-	memd(r7+#128) = r1:0
-	r15 = usr
-	r14 = p3:0
-	r19 = lc0
-	r18 = sa0
-	r17 = lc1
-	r16 = sa1
-	r23 = gp
-	r22 = ugp
-	r13 = ssr
-	r12 = elr
-	r11 = ccr
-	r21 = cs1
-	r20 = cs0
-	r9 = m1
-	r8 = m0
-	/* Preserve SSR.UM (bit 16) from old ctx — hardware clears UM on
-	   exception entry, but the bit tracks the guest's virtual user mode.
-	   r14 (guest p3:0) is already captured, so we can freely use predicates. */
-	r15 = memw(r7+#80)
-	p0 = tstbit(r15, #16)
-	r15 = setbit(r13, #16)
-	if (p0) r13 = r15
-	r15 = usr
-	memd(r7+#120) = r15:14
-	memd(r7+#192) = r19:18
-	memd(r7+#208) = r17:16
-	memd(r7+#200) = r23:22
-	memd(r7+#216) = r9:8
-	memw(r7+#80) = r13
-	memw(r7+#28) = r12
-	memw(r7+#84) = r11
-	memd(r7+#272) = r21:20
-	r25:24 = c17:16
-	memd(r7+#280) = r25:24
-	r14 = dmpause
-	memw(r7+#288) = r14
-	r11:10 = g1:0
-	r9:8 = g3:2
-	memd(r7+#256) = r11:10
-	memd(r7+#264) = r9:8
-	/* Run handlers on this hthread's dedicated exception stack. */
-	r28 = htid
-	r28 = add(r28, #1)
-	r27 = ##EXC_STACK_SIZE
-	r29 = ##minivm_exc_stacks
-	r29 += mpyi(r28, r27)
-	r30 = #0
-	jumpr r31
+	{{
+		memd(r0+#CTX_r2928) = r29:28
+		memd(r0+#CTX_r2726) = r27:26
+		r29:28 = c1:0			// lc0:sa0
+	}}
+	{{
+		memd(r0+#CTX_r2524) = r25:24
+		memd(r0+#CTX_r2322) = r23:22
+		r27:26 = c3:2			// lc1:sa1
+	}}
+	{{
+		memd(r0+#CTX_r2120) = r21:20
+		memd(r0+#CTX_r1918) = r19:18
+		r25 = usr
+	}}
+	{{
+		memd(r0+#CTX_r1716) = r17:16
+		memd(r0+#CTX_r1514) = r15:14
+		r24 = p3:0
+	}}
+	{{
+		memd(r0+#CTX_r1312) = r13:12
+		memd(r0+#CTX_r1110) = r11:10
+		r23:22 = s7:6			// ccr:ssr
+	}}
+	{{
+		memd(r0+#CTX_r0908) = r9:8
+		memd(r0+#CTX_r0706) = r7:6
+		r21:20 = g1:0			// gelr, gssr
+	}}
+	{{
+		memd(r0+#CTX_r0504) = r5:4
+		memd(r0+#CTX_r0302) = r3:2
+		r19:18 = g3:2			// gosp, gbadva
+		r7 = r0
+	}}
+	{{
+		memd(r7+#CTX_usrp30) = r25:24
+		memd(r7+#CTX_lc0sa0) = r29:28
+		r2 = elr
+	}}
+	{{
+		memd(r7+#CTX_lc1sa1) = r27:26
+		memd(r7+#CTX_GELR) = r21:20
+		r28 = htid
+	}}
+	{{
+		memd(r7+#CTX_GOSP) = r19:18
+		r4 = memw(r7+#CTX_SSR)
+		r28 = asl(r28, #15)
+	}}
+	/* Preserve SSR.UM (bit 16) from the old context: the bit tracks the
+	   guest's virtual user mode, and an exception does not keep it. */
+	{{
+		memw(r7+#CTX_ELR) = r2
+		r4 = extractu(r4, #1, #16)
+		// Run handlers on this hthread's dedicated exception stack.
+		r29 = add(r28, ##minivm_exc_stacks + EXC_STACK_SIZE)
+	}}
+	{{
+		r22 = insert(r4, #1, #16)
+	}}
+	{{
+		memd(r7+#CTX_SSR) = r23:22
+		crswap(r0, sgp0)
+		r30 = #0
+	}}
+	{{
+		memd(r7+#CTX_r0100) = r1:0
+		jumpr r31
+	}}
 	.size minivm_context_save, . - minivm_context_save
 
 	.equ EXC_STACK_SIZE, 32768
+	.if EXC_STACK_SIZE != (1 << 15)
+	.error "minivm_context_save shifts by log2(EXC_STACK_SIZE)"
+	.endif
 	.equ NUM_EXC_STACKS, 16
 
 	.section .bss
@@ -127,60 +152,120 @@ minivm_exc_stacks:
 	.globl minivm_context_restore_rte
 	.type minivm_context_restore_rte, @function
 	.p2align 2
+/*
+ * Resume the context SGP0 points at. Loads are issued a packet or two
+ * ahead of the control register writes that use them, one write to a
+ * packet; the guest's own registers are loaded as the temporaries free up.
+ * SGP0 stays the context pointer, and r7, the base register, is loaded
+ * last.
+ *
+ * A context that has never run, or has been restarted, also needs the
+ * registers minivm_context_save leaves alone (ThreadContext.reload).
+ */
 minivm_context_restore_rte:
-	r7 = sgp0
-	r11 = memw(r7+#84)
-	r21:20 = memd(r7+#272)
-	ccr = r11
-	cs0 = r20
-	cs1 = r21
-	r25:24 = memd(r7+#280)
-	c17:16 = r25:24
-	r14 = memw(r7+#288)
-	dmresume(r14)
-	r12 = memw(r7+#80)
-	r13 = memw(r7+#28)
-	r19:18 = memd(r7+#192)
-	r17:16 = memd(r7+#208)
-	r23:22 = memd(r7+#200)
-	r15:14 = memd(r7+#120)
-	r9:8 = memd(r7+#216)
-	ssr = r12
-	elr = r13
-	sa0 = r18
-	lc0 = r19
-	sa1 = r16
-	lc1 = r17
-	ugp = r22
-	gp = r23
-	p3:0 = r14
-	usr = r15
-	m0 = r8
-	m1 = r9
-	r11:10 = memd(r7+#256)
-	r9:8 = memd(r7+#264)
-	g1:0 = r11:10
-	g3:2 = r9:8
-	r1:0 = memd(r7+#128)
-	crswap(r0,sgp0)
-	r3:2 = memd(r0+#184)
-	r5:4 = memd(r0+#176)
-	r7:6 = memd(r0+#168)
-	r9:8 = memd(r0+#160)
-	r11:10 = memd(r0+#152)
-	r13:12 = memd(r0+#144)
-	r15:14 = memd(r0+#136)
-	r17:16 = memd(r0+#112)
-	r19:18 = memd(r0+#104)
-	r21:20 = memd(r0+#248)
-	r23:22 = memd(r0+#240)
-	r25:24 = memd(r0+#232)
-	r27:26 = memd(r0+#224)
-	r29:28 = memd(r0+#96)
-	r31:30 = memd(r0+#88)
-	crswap(r0,sgp0)
-	rte
+	{{
+		r7 = sgp0
+	}}
+	{{
+		r9 = memub(r7+#CTX_reload)
+		r13 = memw(r7+#CTX_SSR)
+	}}
+	{{
+		r15 = memw(r7+#CTX_ELR)
+		r17:16 = memd(r7+#CTX_lc0sa0)
+	}}
+	{{
+		p0 = cmp.eq(r9, #0)
+		if (!p0.new) jump:nt .Lrestore_full
+		r19:18 = memd(r7+#CTX_lc1sa1)
+	}}
+	{{
+		ssr = r13
+		r21:20 = memd(r7+#CTX_usrp30)
+		r3:2 = memd(r7+#CTX_GELR)
+	}}
+	{{
+		elr = r15
+		r5:4 = memd(r7+#CTX_GOSP)
+		r11:10 = memd(r7+#CTX_r1110)
+	}}
+	{{
+		c1:0 = r17:16
+		r13:12 = memd(r7+#CTX_r1312)
+		r15:14 = memd(r7+#CTX_r1514)
+	}}
+	{{
+		c3:2 = r19:18
+		r17:16 = memd(r7+#CTX_r1716)
+		r19:18 = memd(r7+#CTX_r1918)
+	}}
+	{{
+		p3:0 = r20
+		r27:26 = memd(r7+#CTX_r2726)
+		r25:24 = memd(r7+#CTX_r2524)
+	}}
+	{{
+		usr = r21
+		r21:20 = memd(r7+#CTX_r2120)
+		r23:22 = memd(r7+#CTX_r2322)
+	}}
+	{{
+		g1:0 = r3:2
+		r3:2 = memd(r7+#CTX_r0302)
+		r29:28 = memd(r7+#CTX_r2928)
+	}}
+	{{
+		g3:2 = r5:4
+		r5:4 = memd(r7+#CTX_r0504)
+		r31:30 = memd(r7+#CTX_r3130)
+	}}
+	{{
+		r9:8 = memd(r7+#CTX_r0908)
+		r1:0 = memd(r7+#CTX_r0100)
+	}}
+	{{
+		r7:6 = memd(r7+#CTX_r0706)
+	}}
+	{{
+		rte
+	}}
 	.size minivm_context_restore_rte, . - minivm_context_restore_rte
+
+/*
+ * First run of a virtual CPU: load the registers the monitor otherwise
+ * leaves to the hardware thread, then resume as usual.
+ */
+.Lrestore_full:
+	{{
+		r3:2 = memd(r7+#CTX_cs1cs0)
+		r5:4 = memd(r7+#CTX_framelimit)
+	}}
+	{{
+		r9 = memw(r7+#CTX_CCR)
+		r11 = memw(r7+#CTX_dm0)
+	}}
+	{{
+		c13:12 = r3:2
+		r13:12 = memd(r7+#CTX_gpugp)
+		r15:14 = memd(r7+#CTX_m1m0)
+	}}
+	{{
+		c17:16 = r5:4
+		memb(r7+#CTX_reload) = #0
+	}}
+	{{
+		ccr = r9
+	}}
+	{{
+		dmresume(r11)
+	}}
+	{{
+		c11:10 = r13:12
+	}}
+	{{
+		c7:6 = r15:14
+		jump minivm_context_restore_rte
+	}}
 
 	.globl minivm_tlb_insert
 	.type minivm_tlb_insert, @function

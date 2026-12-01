@@ -721,6 +721,7 @@ impl Mon {
     pub fn create_vcpu(&mut self, cpu: usize, init: VcpuInit) {
         let c = &mut self.cpus[cpu];
         c.ctx = ThreadContext::zeroed();
+        c.ctx.reload = 1;
         c.ctx.elr = init.pc;
         c.ctx.r2928 = (init.sp as u64) << 32;
         c.ctx.r0100 = init.arg as u64;
