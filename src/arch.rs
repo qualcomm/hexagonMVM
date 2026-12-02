@@ -82,6 +82,18 @@ pub fn syscfg() -> u32 {
     v
 }
 
+/// The system QTimer's count, from the core's TIMERHI/TIMERLO registers: one
+/// 64-bit read, with no bus access (the MMIO frame takes three) and no
+/// chance of a carry between the halves.
+#[inline(always)]
+pub fn timer_count() -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        asm!("r1:0 = s57:56", out("r0") lo, out("r1") hi, options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
 /// Hardware thread mode control: enable bits low, wait bits high.
 #[inline(always)]
 pub fn modectl() -> u32 {

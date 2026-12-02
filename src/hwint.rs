@@ -35,8 +35,6 @@ const QT_CNTFRQ: u32 = 0x000;
 const QT_CNTSR: u32 = 0x004;
 const QT_CNTACR: u32 = 0x040;
 const QT_FRAME: u32 = 0x1000;
-const QTF_CNT_LO: u32 = 0x00;
-const QTF_CNT_HI: u32 = 0x04;
 const QTF_CVAL_LO: u32 = 0x20;
 const QTF_CVAL_HI: u32 = 0x24;
 const QTF_CTL: u32 = 0x2c;
@@ -116,15 +114,7 @@ fn set_match(ticks: u64) {
 }
 
 pub fn read_count() -> u64 {
-    unsafe {
-        loop {
-            let hi = mmio_read(qtimer_frame(QTF_CNT_HI));
-            let lo = mmio_read(qtimer_frame(QTF_CNT_LO));
-            if hi == mmio_read(qtimer_frame(QTF_CNT_HI)) {
-                return ((hi as u64) << 32) | lo as u64;
-            }
-        }
-    }
+    arch::timer_count()
 }
 
 impl Mon {
