@@ -57,6 +57,12 @@
 	jumpr r31
 	ENDFUNC minivm_rd_modectl
 
+	/* u64 minivm_rd_timer(void): TIMERHI:TIMERLO */
+	FUNC minivm_rd_timer
+	r1:0 = s57:56
+	jumpr r31
+	ENDFUNC minivm_rd_timer
+
 	FUNC minivm_rd_cfgbase
 	r0 = cfgbase
 	jumpr r31

@@ -18,6 +18,7 @@ extern "C" {
     fn minivm_rd_syscfg() -> u32;
     fn minivm_rd_modectl() -> u32;
     fn minivm_rd_cfgbase() -> u32;
+    fn minivm_rd_timer() -> u64;
     fn minivm_rd_rev() -> u32;
     fn minivm_wr_syscfg(v: u32);
     fn minivm_wr_sgp0(ctx: u32);
@@ -104,6 +105,14 @@ pub fn badva() -> u32 {
 #[inline(always)]
 pub fn syscfg() -> u32 {
     unsafe { minivm_rd_syscfg() }
+}
+
+/// The system QTimer's count, from the core's TIMERHI/TIMERLO registers: one
+/// 64-bit read, with no bus access (the MMIO frame takes three) and no
+/// chance of a carry between the halves.
+#[inline(always)]
+pub fn timer_count() -> u64 {
+    unsafe { minivm_rd_timer() }
 }
 
 /// Hardware thread mode control: enable bits low, wait bits high.
