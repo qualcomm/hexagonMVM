@@ -56,13 +56,11 @@ pub extern "C" fn minivm_trap1(ctx: *mut ThreadContext) {
 
 /// The virtual instructions.
 ///
-/// The simple, frequent ones (0 vmversion, 1 vmrte, 2 vmsetvec, 3 vmsetie,
-/// 4 vmgetie, 17 vmyield, 20 vmvpid, 21 vmsetregs, 22 vmgetregs, 25
-/// vmpmuconfig) and a guest's trap0 events are also handled in entry.S,
-/// before the context is saved and without coming here. They do exactly what
-/// the arms below do, and hand over to this code whenever the case is not
-/// plain (interrupt work pending, no event vector); change one, change the
-/// other.
+/// vmrte and vmsetie, and a guest's trap0 events, are also handled in
+/// entry.S, before the context is saved and without coming here: they are
+/// what a guest does most. They do exactly what the arms below do, and hand
+/// over to this code whenever the case is not plain (interrupt work pending,
+/// no event vector); change one, change the other.
 fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
     let (r0, r1, r2, r3) = {
         let c = &m.cpus[cpu];

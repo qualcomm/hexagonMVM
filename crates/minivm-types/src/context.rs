@@ -342,7 +342,7 @@ mod tests {
 
         use crate::regs::Ssr;
         use crate::vm::{
-            GSSR_IE_BIT, GSSR_UM_BIT, TRAP0_GEVB_OFFSET, VMSTATUS_IE, VMSTATUS_VMWORK, VM_VERSION,
+            GSSR_IE_BIT, GSSR_UM_BIT, TRAP0_GEVB_OFFSET, VMSTATUS_IE, VMSTATUS_VMWORK,
         };
         assert_eq!(
             1usize << entry("VMSTATUS_VMWORK_BIT"),
@@ -353,7 +353,6 @@ mod tests {
         assert_eq!(entry("SSR_GM_BIT"), Ssr::GUEST_BIT as usize);
         assert_eq!(entry("GSSR_UM_BIT"), GSSR_UM_BIT as usize);
         assert_eq!(entry("GSSR_IE_BIT"), GSSR_IE_BIT as usize);
-        assert_eq!(entry("VM_VERSION"), VM_VERSION as usize);
         assert_eq!(entry("GEVB_TRAP0"), TRAP0_GEVB_OFFSET as usize);
     }
 
