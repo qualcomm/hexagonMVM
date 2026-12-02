@@ -28,7 +28,7 @@ OUT=${OUT:-target/trap-bench-h2}
 mkdir -p "$OUT"
 CC=$HEXAGON_TOOLS/bin/hexagon-clang
 
-"$CC" -O1 -mv$ARCH -DH2 -DARCHV=$ARCH -I "$INSTALL/include" -c -o "$OUT/trap_bench.o" "$SRC/trap_bench.c"
+"$CC" -O1 -mv$ARCH -DH2 -DARCHV=$ARCH -DCASES=${CASES:-0xffff} -I "$INSTALL/include" -c -o "$OUT/trap_bench.o" "$SRC/trap_bench.c"
 "$CC" -o "$OUT/trap_bench.elf" "$OUT/trap_bench.o" \
 	-Wl,--defsym=__bootvm_entry_point=hexagon_pre_main \
 	-Wl,--defsym=__bootvm_entry=qdsp6_pre_main \

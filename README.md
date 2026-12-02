@@ -251,20 +251,24 @@ can). Average pcycles per call, trap and return, hexagon-sim v81 `--timing`
 
 | Operation | hexagon-hypervisor | minivm before | minivm |
 |-----------|-------------------:|--------------:|-------:|
-| `vmversion` | 97 | 365 | 58 |
-| `vmgetie` | 99 | 365 | 61 |
-| `vmsetie` | 146 | 460 | 81 |
-| `vmvpid` | 97 | 367 | 59 |
+| `vmsetie` | 146 | 460 | 80 |
 | `trap0evt` | 272 | 875 | 134 |
-| `vmsetvec` | 118 | 371 | 64 |
-| `vmyield` | 115 | 364 | 58 |
-| `vmgetregs` | 98 | 365 | 61 |
-| `vmintop` (no-op) | 137 | 384 | 235 |
-| `vmgetinfo` | 129 | 388 | 232 |
+| `vmtimerop` (get time) | 138 | 895 | 243 |
+| `vmintop` (no-op) | 137 | 384 | 240 |
+| `vmgetinfo` | 129 | 388 | 230 |
+| `vmversion` | 97 | 365 | 200 |
+| `vmgetie` | 99 | 365 | 200 |
+| `vmvpid` | 97 | 367 | 202 |
+| `vmsetvec` | 118 | 371 | 205 |
+| `vmyield` | 115 | 364 | 198 |
+| `vmgetregs` | 98 | 365 | 202 |
+| TLB miss, per load (minivm only) | | 662 | 481 |
 
-The ones that take the general path (`vmintop`, `vmgetinfo`, and the rest
-not listed above) do real work in Rust under the monitor lock, and still
-cost more than hexagon-hypervisor's.
+`vmsetie`, `vmrte` and a guest's `trap0` are what Linux and Zephyr do most
+(every irq disable and enable, every event return, every system call), and
+those are the ones finished in assembly. The rest go through Rust; the
+ones from `vmversion` down run only at boot, or rarely, in either OS. `vmtimerop` is read on every `ktime_get` and
+`k_cycle_get`; it reads the core's TIMER registers, not the QTimer frame.
 
 ### Host unit tests
 
