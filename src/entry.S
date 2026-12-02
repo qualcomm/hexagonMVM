@@ -45,7 +45,6 @@
 	.equ SSR_GM_BIT, 19
 	.equ GSSR_UM_BIT, 31
 	.equ GSSR_IE_BIT, 30
-	.equ VM_VERSION, 0x800
 	.equ GEVB_TRAP0, 20
 
 	.section .bss
@@ -105,27 +104,39 @@ _start:
 	.endr
 
 /*
- * The fast paths, for the events that are taken most often: the simple
- * virtual instructions (trap1) and a guest's trap0, which the monitor
- * only forwards as an event. They avoid saving and restoring the whole
- * context, and take care of the cases that are always simple. Whatever is
- * not simple is handed to the general path, before anything has been
- * changed, so it behaves as if the fast path were not there.
+ * The fast paths. Everything else is Rust (see traps.rs); only what a
+ * guest does on its hottest paths is here, because a full save and restore
+ * plus the Rust handler costs several times what these do:
+ *
+ *   vmsetie   Linux and Zephyr call it for every irq-disable/enable pair
+ *             (spin_lock_irqsave, irq_lock), and Linux four times per
+ *             syscall return;
+ *   vmrte     ends every event: syscall, page fault and interrupt;
+ *   trap0     a guest's system call, which the monitor only forwards to
+ *             the guest as an event.
+ *
+ * The rest of the virtual instructions run once at boot, or at most once
+ * per interrupt, and are not worth the assembly.
+ *
+ * A fast path avoids saving and restoring the whole context, and takes care
+ * of the cases that are always simple. Whatever is not simple is handed to
+ * the general path before anything has been changed, so it behaves as if
+ * the fast path were not there.
  *
  * Protocol. A fast path is entered with the guest's r0 in SGP0 and the
  * ThreadContext in r0, as the EVENT macro leaves them. It spills the
  * registers it uses into their slots in the ThreadContext (r2-r4 always,
  * r5-r7 if it wants them), puts SSR in r2 and the guest's predicates in
- * r4, and leaves through .Lfast_exit (or .Lfast_exit567) with SGP0 holding
- * the guest's new r0. To give up it restores r5-r7 if it spilled them and
- * jumps to .Lslow_trap1 or .Lslow_trap0, which restore the rest.
+ * r4, and leaves through .Lfast_exit with SGP0 holding the guest's new r0.
+ * To give up it restores r5-r7 and jumps to .Lslow_trap1 or .Lslow_trap0,
+ * which restore the rest.
  *
  * The state a fast path changes is the guest's own (registers, GELR..GBADVA,
- * ELR, SSR, the event vector) and its interrupt enable. The enable is a
- * bit in the byte other threads set VMWORK in, so it is only changed with
- * the monitor lock held (k0lock), and turning interrupts on takes the lock
- * to look at VMWORK in the same breath: work for this CPU is left to the
- * general path, which also delivers it.
+ * ELR, SSR) and its interrupt enable. The enable is a bit in the byte other
+ * threads set VMWORK in, so it is only changed with the monitor lock held
+ * (k0lock), and turning interrupts on takes the lock to look at VMWORK in
+ * the same breath: work for this CPU is left to the general path, which
+ * also delivers it.
  *
  * Mind the packets: everything in one reads the registers as they were
  * before it, predicates read through p3:0 included.
@@ -218,7 +229,7 @@ _start:
 .Lt0_done:
 	{{
 		g1:0 = r7:6
-		jump .Lfast_exit567
+		jump .Lfast_exit
 	}}
 
 /* Not a case for the fast path: undo it and go through Rust. */
@@ -242,11 +253,10 @@ _start:
 
 
 /*
- * trap1: the virtual instructions. The hot, simple ones are handled by the
- * code above and below with a handful of registers, no call into the
- * monitor proper and, unless they change the guest's interrupt enable,
- * without the monitor lock. Everything else (and anything unusual about
- * one of those) takes the general path through minivm_trap1.
+ * trap1: the virtual instructions. vmrte and vmsetie are handled here,
+ * with a handful of registers and no call into the monitor proper;
+ * everything else (and anything unusual about those two) takes the general
+ * path through minivm_trap1.
  */
 .Ltrap1:
 	{{
@@ -284,24 +294,9 @@ _start:
 	call minivm_trap1
 	jump minivm_context_restore_rte
 
-/* Return to the guest: SGP0 is its r0, r2 the entry SSR, r4 its predicates. */
+/* Return to the guest: SGP0 is its r0, r2 the entry SSR, r4 its predicates,
+   and r5-r7 were spilled. */
 .Lfast_exit:
-	{{
-		r2 = setbit(r2, #SSR_UM_BIT)
-		p3:0 = r4
-		r4 = memw(r0+#CTX_r0504)
-	}}
-	{{
-		ssr = r2
-		r3:2 = memd(r0+#CTX_r0302)
-	}}
-	{{
-		crswap(r0, sgp0)
-		rte
-	}}
-
-/* The same, for a handler that spilled r5-r7 as well. */
-.Lfast_exit567:
 	{{
 		r2 = setbit(r2, #SSR_UM_BIT)
 		p3:0 = r4
@@ -316,39 +311,6 @@ _start:
 	{{
 		crswap(r0, sgp0)
 		rte
-	}}
-
-/* vmversion */
-.Lft1_version:
-	{{
-		r3 = ##VM_VERSION
-	}}
-	{{
-		sgp0 = r3
-		jump .Lfast_exit
-	}}
-
-/* vmgetie */
-.Lft1_getie:
-	{{
-		r3 = memub(r0+#CTX_VMSTATUS)
-	}}
-	{{
-		r3 = extractu(r3, #1, #VMSTATUS_IE_BIT)
-	}}
-	{{
-		sgp0 = r3
-		jump .Lfast_exit
-	}}
-
-/* vmvpid */
-.Lft1_vpid:
-	{{
-		r3 = memw(r0+#CTX_ID)
-	}}
-	{{
-		sgp0 = r3
-		jump .Lfast_exit
 	}}
 
 /*
@@ -401,7 +363,7 @@ _start:
 .Lft1_setie_same:
 	{{
 		sgp0 = r6
-		jump .Lfast_exit567
+		jump .Lfast_exit
 	}}
 .Lft1_setie_bail:
 	{{
@@ -447,7 +409,7 @@ _start:
 	}}
 .Lft1_rte_kernel:
 	{{
-		jump .Lfast_exit567
+		jump .Lfast_exit
 	}}
 .Lft1_rte_ie:
 	{{
@@ -478,93 +440,13 @@ _start:
 		jump .Lft1_rte_go
 	}}
 
-/* vmsetvec: the event vector is the argument; returns 0. */
-.Lft1_setvec:
-	{{
-		r3 = sgp0
-	}}
-	{{
-		memw(r0+#CTX_GEVB) = r3
-		r3 = #0
-	}}
-	{{
-		sgp0 = r3
-		jump .Lfast_exit
-	}}
-
-/* vmyield (every virtual CPU has a hardware thread to itself) and
-   vmpmuconfig: just return 0. */
-.Lft1_zero:
-	{{
-		r3 = #0
-	}}
-	{{
-		sgp0 = r3
-		jump .Lfast_exit
-	}}
-
-/* vmgetregs: GELR, GSSR, GOSP and GBADVA come back in r0-r3. r1 is the
-   guest's own again; r2 and r3 are what .Lfast_exit reloads, so they are
-   stored where it finds them (r2 itself holds the entry SSR until then). */
-.Lft1_getregs:
-	{{
-		memd(r0+#CTX_r0706) = r7:6
-		r1 = g1
-	}}
-	{{
-		r7:6 = g3:2
-	}}
-	{{
-		memd(r0+#CTX_r0302) = r7:6
-		r3 = g0
-	}}
-	{{
-		sgp0 = r3
-		r7:6 = memd(r0+#CTX_r0706)
-		jump .Lfast_exit
-	}}
-
-/* vmsetregs: r0-r3 become GELR, GSSR, GOSP and GBADVA. The guest's r0 is
-   already where the result of a call that returns nothing would leave it. */
-.Lft1_setregs:
-	{{
-		memd(r0+#CTX_r0706) = r7:6
-		r6 = sgp0
-	}}
-	{{
-		r7:6 = combine(r1, r6)
-	}}
-	{{
-		g1:0 = r7:6
-		r7:6 = memd(r0+#CTX_r0302)
-	}}
-	{{
-		g3:2 = r7:6
-		r7:6 = memd(r0+#CTX_r0706)
-		jump .Lfast_exit
-	}}
-
 	.p2align 2
 .Lfast_trap1_tab:
 	.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-	.if \n == 0
-	jump .Lft1_version
-	.elseif \n == 1
+	.if \n == 1
 	jump .Lft1_rte
-	.elseif \n == 2
-	jump .Lft1_setvec
-	.elseif \n == 17 || \n == 25
-	jump .Lft1_zero
-	.elseif \n == 21
-	jump .Lft1_setregs
-	.elseif \n == 22
-	jump .Lft1_getregs
 	.elseif \n == 3
 	jump .Lft1_setie
-	.elseif \n == 4
-	jump .Lft1_getie
-	.elseif \n == 20
-	jump .Lft1_vpid
 	.else
 	jump .Lslow_trap1
 	.endif
