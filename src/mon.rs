@@ -281,8 +281,9 @@ pub fn lock() -> MonGuard {
             break;
         }
     }
-    // Not `nomem`: this orders every access to the monitor's state.
-    unsafe { core::arch::asm!("k0lock", options(nostack)) };
+    // An opaque call, so the compiler keeps every access to the monitor's
+    // state on the right side of it.
+    unsafe { arch::k0lock() };
     let cpu = arch::htid();
     LOCK_OWNER.fetch_or(1 << cpu, Ordering::Release);
     // Safety: the lock is held, and handlers do not nest.
@@ -320,7 +321,7 @@ impl MonGuard {
     fn release(&mut self) {
         if self.held {
             LOCK_OWNER.fetch_and(!(1 << self.cpu), Ordering::Release);
-            unsafe { core::arch::asm!("k0unlock", options(nostack)) };
+            unsafe { arch::k0unlock() };
             self.held = false;
         }
     }
@@ -368,7 +369,7 @@ pub fn abandon(code: u32) -> ! {
         let m = unsafe { &mut *core::ptr::addr_of_mut!(MON) };
         m.begin_shutdown(cpu, code);
         LOCK_OWNER.fetch_and(!(1 << cpu), Ordering::Release);
-        unsafe { core::arch::asm!("k0unlock", options(nostack)) };
+        unsafe { arch::k0unlock() };
     } else {
         let mut m = lock();
         m.begin_shutdown(cpu, code);
