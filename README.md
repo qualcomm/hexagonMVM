@@ -83,6 +83,8 @@ The device tree itself is passed to the guest in r0, unchanged.
 |------|---------|
 | `src/entry.S` | Vectors, startup for the boot thread and the others, idle loop |
 | `src/context.S` | Register save and restore around every exception |
+| `src/arch.S` | The privileged instructions and registers Rust code uses, one small function each (`src/arch.rs` wraps them) |
+| `src/semihosting.S` | The simulator's semihosting trap |
 | `src/main.rs` | Boot: discovery, device tree, starting the guest |
 | `src/mon.rs` | Virtual CPUs, virtual interrupt controller, what runs next |
 | `src/traps.rs` | The `trap1` interface, TLB fills, events forwarded to the guest |
@@ -102,6 +104,10 @@ shares the one hardware-TLB representation in `minivm-types`.
 - The Rust nightly pinned in `rust-toolchain.toml` (for `-Zbuild-std`)
 - `hexagon-unknown-none-elf-ld.lld` on `PATH` (from a Hexagon LLVM
   toolchain), or `CC` set to a Hexagon clang for `make`
+- A clang that targets Hexagon, as `clang` on `PATH` or in `CLANG`.
+  `build.rs` uses it to assemble the `.S` files; Rust's inline assembly is
+  not stable on Hexagon, so none of the monitor's assembly is written with
+  `asm!` or `global_asm!`.
 
 ```bash
 make minivm          # release build: target/hexagon-unknown-none-elf/release/minivm

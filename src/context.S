@@ -186,7 +186,7 @@ minivm_context_restore_rte:
 	.type minivm_tlb_insert, @function
 	.p2align 2
 minivm_tlb_insert:
-	{{ tlbw(r1:0, r2) }}
+	{ tlbw(r1:0, r2) }
 	isync
 	jumpr r31
 	.size minivm_tlb_insert, . - minivm_tlb_insert

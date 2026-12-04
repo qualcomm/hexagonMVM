@@ -5,9 +5,40 @@
 
 //! Thin wrappers over the privileged instructions and registers the monitor
 //! uses.
+//!
+//! Inline assembly is not stable on Hexagon, so each instruction is a small
+//! function in `arch.S` that these wrappers call.
 
-use core::arch::asm;
 use minivm_types::arch::ArchVersion;
+
+extern "C" {
+    fn minivm_rd_ipendad() -> u32;
+    fn minivm_rd_htid() -> u32;
+    fn minivm_rd_badva() -> u32;
+    fn minivm_rd_syscfg() -> u32;
+    fn minivm_rd_modectl() -> u32;
+    fn minivm_rd_cfgbase() -> u32;
+    fn minivm_rd_rev() -> u32;
+    fn minivm_wr_syscfg(v: u32);
+    fn minivm_wr_sgp0(ctx: u32);
+    fn minivm_wr_imask(mask: u32);
+    fn minivm_k0lock();
+    fn minivm_k0unlock();
+    fn minivm_syncht();
+    fn minivm_ickill();
+    fn minivm_l2kill();
+    fn minivm_l2gcleaninv();
+    fn minivm_dccleaninvidx(idx: u32);
+    fn minivm_dccleanidx(idx: u32);
+    fn minivm_iassignw(v: u32);
+    fn minivm_swi(mask: u32);
+    fn minivm_cswi(mask: u32);
+    fn minivm_ciad(mask: u32);
+    fn minivm_start(mask: u32);
+    fn minivm_tlbp(key: u32) -> u32;
+    fn minivm_tlbinvasid(asid_field: u32);
+    fn minivm_phys_read32(lower: u32, upper: u32) -> u32;
+}
 
 /// Snapshot of the core interrupt pending and auto-disable masks.
 #[derive(Clone, Copy)]
@@ -46,8 +77,7 @@ const SPLIT_IPEND_IAD: InterruptLayout = InterruptLayout {
 /// A core whose revision is not known is read as IPENDAD.
 #[inline(always)]
 pub fn interrupt_state(arch: Option<ArchVersion>) -> InterruptState {
-    let ipendad: u32;
-    unsafe { asm!("{v} = s20", v = out(reg) ipendad, options(nomem, nostack)) };
+    let ipendad = unsafe { minivm_rd_ipendad() };
     let layout = if arch.is_some_and(ArchVersion::has_split_ipend_iad) {
         SPLIT_IPEND_IAD
     } else {
@@ -62,39 +92,31 @@ pub fn interrupt_state(arch: Option<ArchVersion>) -> InterruptState {
 /// Hardware thread number of the caller.
 #[inline(always)]
 pub fn htid() -> usize {
-    let v: u32;
-    unsafe { asm!("{v} = htid", v = out(reg) v, options(nomem, nostack)) };
-    v as usize
+    unsafe { minivm_rd_htid() as usize }
 }
 
 /// Faulting address of the exception being handled.
 #[inline(always)]
 pub fn badva() -> u32 {
-    let v: u32;
-    unsafe { asm!("{v} = badva", v = out(reg) v, options(nomem, nostack)) };
-    v
+    unsafe { minivm_rd_badva() }
 }
 
 #[inline(always)]
 pub fn syscfg() -> u32 {
-    let v: u32;
-    unsafe { asm!("{v} = syscfg", v = out(reg) v, options(nomem, nostack)) };
-    v
+    unsafe { minivm_rd_syscfg() }
 }
 
 /// Hardware thread mode control: enable bits low, wait bits high.
 #[inline(always)]
 pub fn modectl() -> u32 {
-    let v: u32;
-    unsafe { asm!("{v} = modectl", v = out(reg) v, options(nomem, nostack)) };
-    v
+    unsafe { minivm_rd_modectl() }
 }
 
 /// # Safety
 /// Changes global core configuration.
 #[inline(always)]
 pub unsafe fn set_syscfg(v: u32) {
-    asm!("syscfg = {v}", "isync", v = in(reg) v, options(nomem, nostack));
+    minivm_wr_syscfg(v);
 }
 
 /// Point this thread's exception entry at the context to save into, which
@@ -104,7 +126,7 @@ pub unsafe fn set_syscfg(v: u32) {
 /// `ctx` must be a live `ThreadContext`.
 #[inline(always)]
 pub unsafe fn set_sgp0(ctx: u32) {
-    asm!("sgp0 = {v}", v = in(reg) ctx, options(nomem, nostack));
+    minivm_wr_sgp0(ctx);
 }
 
 /// Set which core interrupts this thread refuses (a set bit masks).
@@ -113,7 +135,7 @@ pub unsafe fn set_sgp0(ctx: u32) {
 /// Changes interrupt routing for the calling thread.
 #[inline(always)]
 pub unsafe fn set_imask(mask: u32) {
-    asm!("imask = {v}", v = in(reg) mask, options(nomem, nostack));
+    minivm_wr_imask(mask);
 }
 
 /// SYSCFG.L2GCA: a global L2 operation is still running.
@@ -122,13 +144,13 @@ pub const SYSCFG_L2GCA: u32 = 1 << 31;
 /// Wait for outstanding memory transactions.
 #[inline(always)]
 pub fn syncht() {
-    unsafe { asm!("syncht", options(nostack)) };
+    unsafe { minivm_syncht() };
 }
 
 /// Invalidate the whole L1 instruction cache.
 #[inline(always)]
 pub fn ickill() {
-    unsafe { asm!("ickill", "isync", options(nostack)) };
+    unsafe { minivm_ickill() };
 }
 
 /// Invalidate the whole L2, discarding dirty lines.
@@ -137,7 +159,7 @@ pub fn ickill() {
 /// Loses whatever the L2 holds that memory does not.
 #[inline(always)]
 pub unsafe fn l2kill() {
-    asm!("l2kill", "isync", options(nostack));
+    minivm_l2kill();
 }
 
 /// Start cleaning and invalidating the whole L2. It completes when
@@ -147,7 +169,7 @@ pub unsafe fn l2kill() {
 /// Changes cache state for every thread.
 #[inline(always)]
 pub unsafe fn l2gcleaninv() {
-    asm!("l2gcleaninv", options(nostack));
+    minivm_l2gcleaninv();
 }
 
 /// Clean and invalidate one L1 data cache line, by set and way.
@@ -156,7 +178,7 @@ pub unsafe fn l2gcleaninv() {
 /// Changes cache state.
 #[inline(always)]
 pub unsafe fn dccleaninvidx(idx: u32) {
-    asm!("dccleaninvidx({i})", i = in(reg) idx, options(nostack));
+    minivm_dccleaninvidx(idx);
 }
 
 /// Clean one L1 data cache line, by set and way.
@@ -165,7 +187,7 @@ pub unsafe fn dccleaninvidx(idx: u32) {
 /// Changes cache state.
 #[inline(always)]
 pub unsafe fn dccleanidx(idx: u32) {
-    asm!("dccleanidx({i})", i = in(reg) idx, options(nostack));
+    minivm_dccleanidx(idx);
 }
 
 /// Choose which hardware threads may take core interrupt `int` (0..15): a
@@ -177,19 +199,19 @@ pub unsafe fn dccleanidx(idx: u32) {
 #[inline(always)]
 pub unsafe fn iassignw(int: u32, masked: u32) {
     let v = (int << 16) | (masked & 0xffff);
-    asm!("iassignw({v})", v = in(reg) v, options(nomem, nostack));
+    minivm_iassignw(v);
 }
 
 /// Raise core interrupts.
 #[inline(always)]
 pub fn swi(mask: u32) {
-    unsafe { asm!("swi({v})", v = in(reg) mask, options(nomem, nostack)) };
+    unsafe { minivm_swi(mask) };
 }
 
 /// Cancel pending software interrupts.
 #[inline(always)]
 pub fn cswi(mask: u32) {
-    unsafe { asm!("cswi({v})", v = in(reg) mask, options(nomem, nostack)) };
+    unsafe { minivm_cswi(mask) };
 }
 
 /// Clear core interrupts' auto-disable bits, making them deliverable again.
@@ -202,7 +224,7 @@ pub fn cswi(mask: u32) {
 /// The caller must have dealt with the line the L2VIC is presenting.
 #[inline(always)]
 pub unsafe fn ciad(mask: u32) {
-    asm!("ciad({v})", v = in(reg) mask, options(nomem, nostack));
+    minivm_ciad(mask);
 }
 
 /// Start hardware threads. They begin at the reset vector.
@@ -211,7 +233,7 @@ pub unsafe fn ciad(mask: u32) {
 /// The reset path must be ready for them.
 #[inline(always)]
 pub unsafe fn start_threads(mask: u32) {
-    asm!("start({v})", v = in(reg) mask, options(nomem, nostack));
+    minivm_start(mask);
 }
 
 extern "C" {
@@ -235,9 +257,7 @@ pub unsafe fn tlbw(entry: u64, index: u32) {
 /// nothing matches; otherwise it is the index of the matching entry.
 #[inline(always)]
 pub fn tlbp(key: u32) -> u32 {
-    let v: u32;
-    unsafe { asm!("{v} = tlbp({k})", v = out(reg) v, k = in(reg) key, options(nomem, nostack)) };
-    v
+    unsafe { minivm_tlbp(key) }
 }
 
 /// Drop every non-global TLB entry belonging to `asid`.
@@ -246,7 +266,7 @@ pub fn tlbp(key: u32) -> u32 {
 /// The caller must hold the monitor lock.
 #[inline(always)]
 pub unsafe fn tlbinvasid(asid: u32) {
-    asm!("tlbinvasid({a})", "isync", a = in(reg) asid << 20, options(nomem, nostack));
+    minivm_tlbinvasid(asid << 20);
 }
 
 /// Read a word of physical memory without going through the TLB.
@@ -254,15 +274,37 @@ pub unsafe fn tlbinvasid(asid: u32) {
 pub fn phys_read32(pa: u64) -> u32 {
     let upper = (pa >> 11) as u32;
     let lower = (pa & 0x7fc) as u32;
-    let v: u32;
-    unsafe {
-        asm!(
-            "{v} = memw_phys({l},{u})",
-            v = out(reg) v, l = in(reg) lower, u = in(reg) upper,
-            options(nostack)
-        );
-    }
-    v
+    unsafe { minivm_phys_read32(lower, upper) }
+}
+
+/// Take the monitor lock (the core's global kernel lock), waiting for it.
+///
+/// # Safety
+/// Every `k0lock` must be paired with one `k0unlock` by the same thread.
+#[inline(always)]
+pub unsafe fn k0lock() {
+    minivm_k0lock();
+}
+
+/// Release the monitor lock.
+///
+/// # Safety
+/// The calling thread must hold it.
+#[inline(always)]
+pub unsafe fn k0unlock() {
+    minivm_k0unlock();
+}
+
+/// Read the core's CFGBASE register: bits [35:16] of the config table.
+#[inline(always)]
+pub fn cfgbase() -> u32 {
+    unsafe { minivm_rd_cfgbase() }
+}
+
+/// Read the core's REV register.
+#[inline(always)]
+pub fn rev() -> u32 {
+    unsafe { minivm_rd_rev() }
 }
 
 /// Build a raw hardware TLB entry (sentinel-PPD format).

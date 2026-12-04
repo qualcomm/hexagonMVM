@@ -19,7 +19,6 @@
 
 #![no_std]
 #![no_main]
-#![feature(asm_experimental_arch)]
 
 mod arch;
 mod cache;
@@ -38,9 +37,6 @@ use minivm_types::regs::boot_defaults::{THREAD_CCR, THREAD_USR};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use mon::{tlb, va, VcpuInit, MAX_HT};
-
-core::arch::global_asm!(include_str!("entry.S"));
-core::arch::global_asm!(include_str!("context.S"));
 
 const MINIVM_LINK_ADDR: u32 = 0xff00_0000;
 

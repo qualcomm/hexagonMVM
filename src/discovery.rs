@@ -104,24 +104,6 @@ impl Platform {
     }
 }
 
-#[cfg(target_arch = "hexagon")]
-fn read_cfgbase() -> u32 {
-    let val: u32;
-    unsafe {
-        core::arch::asm!("{v} = cfgbase", v = out(reg) val, options(nomem, nostack));
-    }
-    val
-}
-
-#[cfg(target_arch = "hexagon")]
-fn read_rev() -> u32 {
-    let val: u32;
-    unsafe {
-        core::arch::asm!("{v} = rev", v = out(reg) val, options(nomem, nostack));
-    }
-    val
-}
-
 /// Read one config table entry. `offset` is a byte offset into the ROM.
 ///
 /// The table is read by physical address: the monitor runs with the MMU on
@@ -136,11 +118,11 @@ fn cfg_word(cfg_base: u32, offset: u32) -> u32 {
 pub fn discover() -> Platform {
     let mut p = Platform::empty();
 
-    p.rev = read_rev();
+    p.rev = crate::arch::rev();
     p.arch = ArchVersion::from_rev((p.rev & 0xFF) as u8);
 
     // cfgbase holds bits [35:16]; the low 16 bits of the address are zero.
-    let cfgbase = read_cfgbase();
+    let cfgbase = crate::arch::cfgbase();
     if cfgbase == 0 {
         return p;
     }
