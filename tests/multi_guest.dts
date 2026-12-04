@@ -1,0 +1,43 @@
+/*
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ */
+
+/*
+ * Two guests side by side, each with two hardware threads, 1M of memory and
+ * one interrupt line, for tests/mg_guest.S, which is loaded at each guest's
+ * entry. QEMU's virt machine takes this as its device tree (-dtb) and adds
+ * its own devices to the /soc it asks for. There is no PL011 here, so the
+ * monitor's own messages go out by semihosting while it starts. See
+ * README.md for what the hvm properties mean.
+ */
+
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <1>;
+	compatible = "minivm,test";
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+	};
+
+	hvm {
+		guest0 {
+			hvm,cpus = <0 1>;
+			hvm,entry = <0xa0000000>;
+			hvm,memory = <0xa0000000 0x100000>;
+			hvm,interrupts = <40>;
+		};
+
+		guest1 {
+			hvm,cpus = <2 3>;
+			hvm,entry = <0xb0000000>;
+			hvm,memory = <0xb0000000 0x100000>;
+			hvm,interrupts = <41>;
+		};
+	};
+};

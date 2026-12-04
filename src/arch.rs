@@ -94,14 +94,6 @@ pub fn timer_count() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-/// Hardware thread mode control: enable bits low, wait bits high.
-#[inline(always)]
-pub fn modectl() -> u32 {
-    let v: u32;
-    unsafe { asm!("{v} = modectl", v = out(reg) v, options(nomem, nostack)) };
-    v
-}
-
 /// # Safety
 /// Changes global core configuration.
 #[inline(always)]

@@ -32,8 +32,9 @@ What it does not do:
   machine reject its device tree with other firmware too, so there was
   nothing to compare against.
 - **No scheduler.** Every virtual CPU is pinned to its own hardware thread,
-  so a guest cannot have more virtual CPUs than the machine has threads, and
-  there is one guest. This image has room for sixteen threads.
+  so a guest cannot have more virtual CPUs than it has threads. This image
+  has room for sixteen threads and four guests, which share the machine by
+  partitioning it (see "Several guests"), not by taking turns.
 - **V68- and V81-family cores are tested.** V85 has been exercised on QEMU's
   `sm8975-nsp` machine. Other revisions are allowed to boot, but have not yet
   received the same validation.
@@ -73,6 +74,54 @@ the loader left them on, in which case they may hold its writes and are
 left alone. It then sizes the L2 from the config table and makes it
 write-back. The guest's `vmcache` requests are carried out on
 whole caches.
+
+### Several guests
+
+Given a device tree with an `/hvm` node, minivm runs one guest for each of
+its children, side by side. Without one it runs a single guest that owns
+everything, as it always has. A guest is given what its node lists, and
+nothing else:
+
+```dts
+hvm {
+    guest0 {
+        hvm,cpus = <0 1>;                        /* its hardware threads */
+        hvm,entry = <0xa0000000>;                /* where it is loaded and entered */
+        hvm,dtb = <0x8a000000>;                  /* its own device tree, for r0 */
+        hvm,memory = <0xa0000000 0x4000000>;     /* <base size> pairs: RAM */
+        hvm,mmio = <0x10000000 0x1000>;          /* <base size> pairs: devices */
+        hvm,interrupts = <47>;                   /* L2VIC lines */
+    };
+    guest1 { /* ... */ };
+};
+```
+
+All numbers are single cells, so physical addresses below 4G. `hvm,dtb` is
+optional (r0 is 0 without it); the others, except `hvm,mmio` and
+`hvm,interrupts`, are required.
+
+What that means for a guest:
+
+| | |
+|--|--|
+| Hardware threads | Its virtual CPUs run on those and only those. It sees them as virtual CPUs 0, 1, ... in order, whichever threads they are, and `vmgetinfo` reports them as a mask of the lowest bits. Its `vmstart` fails once they are all in use. |
+| Memory and devices | Every translation minivm installs is confined to the guest's `hvm,memory` and `hvm,mmio` ranges, whatever page table it builds, and so is every page-table walk it asks for (RAM only: minivm never reads a guest's device registers). A large page that reaches outside them is cut down to a smaller one that does not; the part outside is a page fault, as unmapped memory is. |
+| Interrupts | It can enable and receive only the L2VIC lines in `hvm,interrupts`, delivered as the same virtual interrupt numbers as before (32 + line). The timer line is minivm's. |
+| Other guests | It cannot name their virtual CPUs (`vmintop` post to one fails) or share their address spaces (ASIDs are per guest), and its `vmgettime`/`vmsettime` state is its own. |
+| Stopping | A guest ends when its last virtual CPU stops; its threads then idle for good and its interrupt lines go quiet. The others carry on. The machine exits when the last guest has ended, with the strongest status any virtual CPU stopped with. |
+
+minivm refuses to start (and says why, while it can still print) unless the
+guests are a partition of the machine: every thread exists and is in one
+guest; no memory or device range is in two guests, or reaches minivm's own
+memory or its interrupt controller; the entry and device tree are in the
+guest's memory; and no L2VIC line is in two guests or is the timer's.
+
+Not isolated, because the hardware does not allow it: the caches and TLB are
+shared (so a guest can slow another down, and `vmcache` cleans whole caches),
+as are the 128 address-space IDs (a guest that creates enough address spaces
+can starve another of them), and anything that can do DMA can reach all of
+memory. All L2VIC interrupts are taken on hardware thread 0, whichever guest
+owns it.
 
 ### What it takes from the device tree
 
@@ -189,6 +238,7 @@ C, and check the interface operation by operation:
 | `hvm_mmu` | every page size, `vmclrmap`, permission and user faults |
 | `hvm_varadix` | the same through variable-radix tables (`vmnewmap` type 3), every leaf size from 4K to 16M, and the maps `vmnewmap` refuses |
 | `hvm_timer` | a timeout on every CPU at once, 256 times each |
+| `multi_guest` | two guests at once (`tests/mg_guest.S` built for two addresses, `tests/multi_guest.dts`): each sees only its own threads, memory and interrupt lines, and the other guest's are out of reach; one stops while the other carries on |
 
 On QEMU, `hvm_timer` sees wake-ups milliseconds late, from QEMU running
 the guest's CPUs on host time, so it only fails one later than a second;
@@ -198,7 +248,8 @@ on hexagon-sim the latest is about 13us.
 make guest-tests
 ```
 
-or the assembly ones through cargo (missing tools are reported as errors):
+`multi_guest` needs `dtc` too (package `device-tree-compiler`). Or the
+assembly ones through cargo (missing tools are reported as errors):
 
 ```bash
 cargo test -p minivm-guest-tests --target x86_64-unknown-linux-gnu

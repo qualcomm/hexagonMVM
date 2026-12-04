@@ -12,5 +12,6 @@
 extern crate alloc;
 
 pub mod asid;
+pub mod guestmap;
 pub mod tlb_fill;
 pub mod translate;

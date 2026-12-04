@@ -3,8 +3,15 @@
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
-//! Monitor state: the virtual CPUs, the VM's virtual interrupt controller,
-//! and the rule for what a hardware thread runs when a handler returns.
+//! Monitor state: the guests, their virtual CPUs and virtual interrupt
+//! controllers, and the rule for what a hardware thread runs when a handler
+//! returns.
+//!
+//! The machine's hardware threads are partitioned among up to `MAX_GUESTS`
+//! guests, each of which owns some threads, some physical memory and device
+//! ranges, and some L2VIC lines, and nothing else; see `Guest`. A virtual
+//! CPU is named by its guest-relative number, so every guest sees its
+//! threads as 0, 1, 2, ... whichever they are.
 //!
 //! Every virtual CPU is pinned to one hardware thread for its whole life, so
 //! there is no scheduler and nothing is ever migrated: registers the core
@@ -29,6 +36,7 @@
 //! it. Posting only makes an interrupt pending.
 
 use minivm_mem::asid::AsidTable;
+use minivm_mem::guestmap::AccessMap;
 use minivm_types::context::ThreadContext;
 use minivm_types::regs::Ssr;
 use minivm_types::stop::StopReason;
@@ -57,9 +65,15 @@ pub const SHARED_INTS: u32 = 320;
 const SH_WORDS: usize = (SHARED_INTS as usize) / 32;
 /// The per-CPU interrupt a `vmtimerop` timeout arrives on.
 pub const TIME_GUESTINT: u32 = 12;
-/// VM index reported in virtual CPU ids. It must not be 0: `vmintop(post)`
-/// takes a zero id to mean "the caller".
+/// Guests the monitor can run at once.
+pub const MAX_GUESTS: usize = 4;
+/// VM index of guest 0 in virtual CPU ids; guest `g` is `VM_IDX + g`. It must
+/// not be 0: `vmintop(post)` takes a zero id to mean "the caller".
 pub const VM_IDX: u8 = 2;
+/// Words of a bitmap with a bit for each L2VIC line.
+pub const LINE_WORDS: usize = (crate::hwint::L2VIC_LINES / 32) as usize;
+/// A hardware thread that belongs to no guest.
+pub const NO_GUEST: u8 = 0xff;
 
 /// Core interrupt that makes a hardware thread enter the monitor. There is
 /// one for all threads, steered with `iassignw` to the threads that have
@@ -100,6 +114,81 @@ pub enum State {
     Waiting,
 }
 
+/// One guest: the hardware threads, memory, devices and interrupt lines it
+/// owns, and the state of its virtual interrupt controller. A guest cannot
+/// name, map or interrupt anything that belongs to another.
+pub struct Guest {
+    /// Configured at boot.
+    pub active: bool,
+    /// Every virtual CPU has stopped.
+    pub done: bool,
+    /// The hardware threads it owns. Its virtual CPU `n` runs on the `n`th
+    /// of them, counting from the lowest.
+    pub threads: u32,
+    /// Live virtual CPUs.
+    pub num_cpus: u32,
+    /// The physical memory and devices it may map.
+    pub access: AccessMap,
+    /// The L2VIC lines it may enable, a bit for each.
+    pub lines: [u32; LINE_WORDS],
+    /// Shared interrupt state, indexed by interrupt number - PERCPU_INTS.
+    pending: [u32; SH_WORDS],
+    enable: [u32; SH_WORDS],
+    /// `vmsettime` state: what to add to the timer to get the guest's
+    /// cycle count, and the packet count it asked for.
+    pub cycle_offset: u64,
+    pub pktcount: u64,
+}
+
+impl Guest {
+    /// A guest that owns these threads, ranges and lines, and has not
+    /// started.
+    pub fn configured(threads: u32, access: AccessMap, lines: [u32; LINE_WORDS]) -> Self {
+        Self {
+            threads,
+            access,
+            lines,
+            ..Self::new()
+        }
+    }
+
+    const fn new() -> Self {
+        Self {
+            active: false,
+            done: false,
+            threads: 0,
+            num_cpus: 0,
+            access: AccessMap::new(),
+            lines: [0; LINE_WORDS],
+            pending: [0; SH_WORDS],
+            enable: [0; SH_WORDS],
+            cycle_offset: 0,
+            pktcount: 0,
+        }
+    }
+
+    /// Hardware threads it owns.
+    pub fn num_threads(&self) -> u32 {
+        self.threads.count_ones()
+    }
+
+    /// Hardware thread that runs the guest's virtual CPU `n`.
+    pub fn thread_of(&self, n: usize) -> Option<usize> {
+        (0..MAX_HT).filter(|t| self.threads & (1 << t) != 0).nth(n)
+    }
+
+    /// Number of the guest's virtual CPU on hardware thread `t`.
+    pub fn index_of(&self, t: usize) -> usize {
+        (self.threads & ((1 << t) - 1)).count_ones() as usize
+    }
+
+    /// Whether L2VIC line `line` is its to enable.
+    pub fn owns_line(&self, line: u32) -> bool {
+        line < crate::hwint::L2VIC_LINES
+            && self.lines[(line / 32) as usize] & (1 << (line % 32)) != 0
+    }
+}
+
 /// One hardware thread and the virtual CPU pinned to it.
 #[repr(C)]
 pub struct Cpu {
@@ -109,6 +198,8 @@ pub struct Cpu {
     /// Context of the idle loop.
     pub idle: ThreadContext,
     pub state: State,
+    /// The guest that owns this hardware thread, or `NO_GUEST`.
+    pub guest: u8,
     /// The hardware thread is up and has been through `secondary_main`.
     pub started: bool,
     /// `vmtimerop` timeout in timer ticks; 0 is none.
@@ -121,6 +212,7 @@ impl Cpu {
             ctx: ThreadContext::zeroed(),
             idle: ThreadContext::zeroed(),
             state: State::Off,
+            guest: NO_GUEST,
             started: false,
             timeout: 0,
         }
@@ -231,12 +323,9 @@ pub struct VcpuInit {
 
 pub struct Mon {
     pub cpus: [Cpu; MAX_HT],
-    /// Shared interrupt state, indexed by interrupt number - PERCPU_INTS.
-    pending: [u32; SH_WORDS],
-    enable: [u32; SH_WORDS],
+    pub guests: [Guest; MAX_GUESTS],
+    /// Which shared interrupts each hardware thread accepts.
     percpu_mask: [[u32; SH_WORDS]; MAX_HT],
-    /// Live virtual CPUs.
-    pub num_cpus: u32,
     /// Hardware threads that exist.
     pub hthreads: u32,
     /// Hardware threads owed a wake-up interrupt.
@@ -251,20 +340,13 @@ pub struct Mon {
     pub phys_end: u32,
     /// Physical 4 MiB window containing monitor-owned interrupt/timer MMIO.
     pub devices_base: u32,
-    /// Guest-physical page range the VM may map.
-    pub fence_lo: u32,
-    pub fence_hi: u32,
     /// Timer tick the QTIMER match is programmed for.
     pub next_ticks: u64,
     pub last_ticks: u64,
-    /// `vmsettime` state: what to add to the timer to get the guest's
-    /// cycle count, and the packet count it asked for.
-    pub cycle_offset: u64,
-    pub pktcount: u64,
-    /// Set once the VM is gone; every thread stops when it sees this.
+    /// Set once every guest is gone; every thread stops when it sees this.
     pub shutdown: bool,
     pub exit_code: u32,
-    /// Strongest HVM stop reason reported by a vCPU so far.
+    /// Strongest HVM stop reason reported by any vCPU of any guest so far.
     pub stop_reason: StopReason,
 }
 
@@ -404,11 +486,9 @@ impl Mon {
     const fn new() -> Self {
         Self {
             cpus: [const { Cpu::new() }; MAX_HT],
-            pending: [0; SH_WORDS],
-            enable: [0; SH_WORDS],
+            guests: [const { Guest::new() }; MAX_GUESTS],
             // Shared interrupts start locally disabled everywhere.
             percpu_mask: [[0; SH_WORDS]; MAX_HT],
-            num_cpus: 0,
             hthreads: 1,
             ipi_pending: 0,
             asids: AsidTable::new(),
@@ -418,28 +498,38 @@ impl Mon {
             phys_base: 0,
             phys_end: 0,
             devices_base: 0,
-            fence_lo: 0,
-            fence_hi: 0xFE000,
             next_ticks: !0,
             last_ticks: 0,
-            cycle_offset: 0,
-            pktcount: 0,
             shutdown: false,
             exit_code: 0,
             stop_reason: StopReason::None,
         }
     }
 
-    /// Id of the virtual CPU on hardware thread `cpu`.
-    pub fn vpid(cpu: usize) -> VmId {
-        VmId::new(VM_IDX, cpu as u16, 0)
+    /// The guest that owns hardware thread `cpu`. Only threads that run a
+    /// virtual CPU come here, and they have one.
+    pub fn guest_of(&self, cpu: usize) -> usize {
+        self.cpus[cpu].guest as usize
     }
 
-    /// Hardware thread running the virtual CPU with this id.
-    pub fn cpu_of(&self, id: u32) -> Option<usize> {
+    /// Id of the virtual CPU on hardware thread `cpu`: the guest's own
+    /// number for it, in the guest's own VM index.
+    pub fn vpid(&self, cpu: usize) -> VmId {
+        let g = self.guest_of(cpu);
+        VmId::new(VM_IDX + g as u8, self.guests[g].index_of(cpu) as u16, 0)
+    }
+
+    /// Hardware thread running the virtual CPU with this id, if it is one
+    /// of the caller's own guest's, and live. A guest cannot name another
+    /// guest's CPUs.
+    pub fn cpu_of(&self, me: usize, id: u32) -> Option<usize> {
+        let g = self.guest_of(me);
         let id = VmId(id);
-        let cpu = id.cpuidx() as usize;
-        (id.vmidx() == VM_IDX && cpu < MAX_HT && self.cpus[cpu].state != State::Off).then_some(cpu)
+        if id.vmidx() != VM_IDX + g as u8 {
+            return None;
+        }
+        let cpu = self.guests[g].thread_of(id.cpuidx() as usize)?;
+        (self.cpus[cpu].state != State::Off).then_some(cpu)
     }
 
     /// Make hardware thread `cpu` enter the monitor..
@@ -512,40 +602,45 @@ impl Mon {
         self.deliver(me, target, idx + PERCPU_INTS)
     }
 
-    /// Find a virtual CPU to take shared interrupt `idx`: one that is
-    /// waiting if possible, otherwise the first that accepts it, starting
-    /// with the caller.
-    fn shint_deliver(&mut self, me: usize, idx: u32) {
-        for cpu in 0..MAX_HT {
+    /// Find a virtual CPU of guest `g` to take shared interrupt `idx`: one
+    /// that is waiting if possible, otherwise the first that accepts it,
+    /// starting with the caller if it is the guest's.
+    fn shint_deliver(&mut self, me: usize, g: usize, idx: u32) {
+        let threads = self.guests[g].threads;
+        for cpu in (0..MAX_HT).filter(|c| threads & (1 << c) != 0) {
             if self.cpus[cpu].state == State::Waiting && self.shint_deliver_cpu(me, cpu, idx) {
                 return;
             }
         }
         for i in 0..MAX_HT {
-            if self.shint_deliver_cpu(me, (me + i) % MAX_HT, idx) {
+            let cpu = (me + i) % MAX_HT;
+            if threads & (1 << cpu) != 0 && self.shint_deliver_cpu(me, cpu, idx) {
                 return;
             }
         }
     }
 
-    /// Post shared interrupt `idx` (interrupt number - PERCPU_INTS).
-    pub fn shint_post(&mut self, me: usize, idx: u32) {
+    /// Post shared interrupt `idx` (interrupt number - PERCPU_INTS) to
+    /// guest `g`.
+    pub fn shint_post(&mut self, me: usize, g: usize, idx: u32) {
         let (w, bit) = ((idx >> 5) as usize, 1u32 << (idx & 31));
-        if self.pending[w] & bit != 0 {
+        let guest = &mut self.guests[g];
+        if guest.pending[w] & bit != 0 {
             return;
         }
-        self.pending[w] |= bit;
-        if self.enable[w] & bit != 0 {
-            self.shint_deliver(me, idx);
+        guest.pending[w] |= bit;
+        if guest.enable[w] & bit != 0 {
+            self.shint_deliver(me, g, idx);
         }
     }
 
-    /// Post an interrupt to a virtual CPU (per-CPU) or to the VM (shared).
+    /// Post an interrupt to a virtual CPU (per-CPU) or to its guest
+    /// (shared).
     pub fn post(&mut self, me: usize, target: usize, intno: u32) -> i32 {
         if intno < PERCPU_INTS {
             self.cpuint_post(me, target, intno);
         } else if intno < PERCPU_INTS + SHARED_INTS {
-            self.shint_post(me, intno - PERCPU_INTS);
+            self.shint_post(me, self.guest_of(target), intno - PERCPU_INTS);
         } else {
             return -1;
         }
@@ -563,12 +658,13 @@ impl Mon {
             c.cpuint_enabled &= !(1 << bit);
             return Some(bit);
         }
+        let g = &mut self.guests[self.cpus[cpu].guest as usize];
         for w in 0..SH_WORDS {
-            let ready = self.pending[w] & self.enable[w] & self.percpu_mask[cpu][w];
+            let ready = g.pending[w] & g.enable[w] & self.percpu_mask[cpu][w];
             if ready != 0 {
                 let bit = ready.trailing_zeros();
-                self.pending[w] &= !(1 << bit);
-                self.enable[w] &= !(1 << bit);
+                g.pending[w] &= !(1 << bit);
+                g.enable[w] &= !(1 << bit);
                 return Some(PERCPU_INTS + w as u32 * 32 + bit);
             }
         }
@@ -581,8 +677,9 @@ impl Mon {
         if ready != 0 {
             return Some(ready.trailing_zeros());
         }
+        let g = &self.guests[self.cpus[cpu].guest as usize];
         for w in 0..SH_WORDS {
-            let ready = self.pending[w] & self.enable[w] & self.percpu_mask[cpu][w];
+            let ready = g.pending[w] & g.enable[w] & self.percpu_mask[cpu][w];
             if ready != 0 {
                 return Some(PERCPU_INTS + w as u32 * 32 + ready.trailing_zeros());
             }
@@ -658,7 +755,11 @@ impl Mon {
             IntOp::Peek => return self.int_peek(me).map_or(-1, |n| n as i32),
             IntOp::Post => {
                 // A zero id means the caller.
-                let target = if arg == 0 { Some(me) } else { self.cpu_of(arg) };
+                let target = if arg == 0 {
+                    Some(me)
+                } else {
+                    self.cpu_of(me, arg)
+                };
                 return target.map_or(-1, |t| self.post(me, t, intno));
             }
             _ => {}
@@ -688,49 +789,61 @@ impl Mon {
         } else if intno < PERCPU_INTS + SHARED_INTS {
             let idx = intno - PERCPU_INTS;
             let (w, bit) = ((idx >> 5) as usize, 1u32 << (idx & 31));
+            let g = self.guest_of(me);
             match op {
                 IntOp::GlobEn => {
-                    if self.enable[w] & bit == 0 {
-                        self.enable[w] |= bit;
-                        crate::hwint::guest_enabled(intno);
-                        if self.pending[w] & bit != 0 {
-                            self.shint_deliver(me, idx);
+                    // A device line is the guest's to enable only if it owns
+                    // it; the others are some other guest's, or nobody's.
+                    if !crate::hwint::may_enable(&self.guests[g], intno) {
+                        return -1;
+                    }
+                    if self.guests[g].enable[w] & bit == 0 {
+                        self.guests[g].enable[w] |= bit;
+                        crate::hwint::guest_enabled(&self.guests[g], intno);
+                        if self.guests[g].pending[w] & bit != 0 {
+                            self.shint_deliver(me, g, idx);
                         }
                     }
                 }
-                IntOp::GlobDis => self.enable[w] &= !bit,
+                IntOp::GlobDis => self.guests[g].enable[w] &= !bit,
                 IntOp::LocEn => {
                     if self.percpu_mask[me][w] & bit == 0 {
                         self.percpu_mask[me][w] |= bit;
-                        if self.enable[w] & self.pending[w] & bit != 0 {
+                        let guest = &self.guests[g];
+                        if guest.enable[w] & guest.pending[w] & bit != 0 {
                             self.shint_deliver_cpu(me, me, idx);
                         }
                     }
                 }
                 IntOp::LocDis => self.percpu_mask[me][w] &= !bit,
                 IntOp::Affinity => {
-                    let target = arg as usize;
-                    if target >= MAX_HT {
+                    // `arg` is one of the guest's own virtual CPU numbers.
+                    let Some(target) = self.guests[g].thread_of(arg as usize) else {
                         return -1;
-                    }
-                    for cpu in 0..MAX_HT {
+                    };
+                    let threads = self.guests[g].threads;
+                    for cpu in (0..MAX_HT).filter(|c| threads & (1 << c) != 0) {
                         self.percpu_mask[cpu][w] &= !bit;
                     }
                     self.percpu_mask[target][w] |= bit;
-                    if self.enable[w] & self.pending[w] & bit != 0 {
+                    let guest = &self.guests[g];
+                    if guest.enable[w] & guest.pending[w] & bit != 0 {
                         self.shint_deliver_cpu(me, target, idx);
                     }
                 }
                 IntOp::Clear => {
-                    self.pending[w] &= !bit;
-                    if clear_rearms_physical(intno, self.enable[w] & bit != 0) {
-                        crate::hwint::guest_enabled(intno);
+                    let guest = &mut self.guests[g];
+                    guest.pending[w] &= !bit;
+                    let enabled = guest.enable[w] & bit != 0;
+                    if clear_rearms_physical(intno, enabled) {
+                        crate::hwint::guest_enabled(&self.guests[g], intno);
                     }
                 }
                 IntOp::Status => {
-                    let pending = (self.pending[w] >> (idx & 31)) & 1;
+                    let guest = &self.guests[g];
+                    let pending = (guest.pending[w] >> (idx & 31)) & 1;
                     let local = (self.percpu_mask[me][w] >> (idx & 31)) & 1;
-                    let enabled = (self.enable[w] >> (idx & 31)) & 1;
+                    let enabled = (guest.enable[w] >> (idx & 31)) & 1;
                     return (pending | (local << 1) | (enabled << 2)) as i32;
                 }
                 _ => return -1,
@@ -746,6 +859,7 @@ impl Mon {
     /// Give hardware thread `cpu` a virtual CPU. It always starts in
     /// guest-kernel mode with its own interrupts off.
     pub fn create_vcpu(&mut self, cpu: usize, init: VcpuInit) {
+        let id = self.vpid(cpu);
         let c = &mut self.cpus[cpu];
         c.ctx = ThreadContext::zeroed();
         c.ctx.reload = 1;
@@ -764,17 +878,22 @@ impl Mon {
         c.ctx.usrp30 = (init.usr as u64) << 32;
         c.ctx.ccr = init.ccr;
         c.ctx.gevb = init.gevb;
-        c.ctx.id = Self::vpid(cpu);
         c.state = State::Running;
         c.timeout = 0;
+        c.ctx.id = id;
         // Shared interrupts start locally disabled on a new vCPU.
         self.percpu_mask[cpu] = [0; SH_WORDS];
-        self.num_cpus += 1;
+        let g = self.guest_of(cpu);
+        self.guests[g].num_cpus += 1;
     }
 
-    /// Lowest hardware thread that is up and has no virtual CPU.
-    pub fn free_cpu(&self) -> Option<usize> {
-        (0..MAX_HT).find(|&i| self.cpus[i].started && self.cpus[i].state == State::Off)
+    /// Lowest hardware thread of guest `g` that is up and has no virtual
+    /// CPU.
+    pub fn free_cpu(&self, g: usize) -> Option<usize> {
+        let threads = self.guests[g].threads;
+        (0..MAX_HT).find(|&i| {
+            threads & (1 << i) != 0 && self.cpus[i].started && self.cpus[i].state == State::Off
+        })
     }
 
     /// Start bringing the machine down: every hardware thread stops as soon
