@@ -100,6 +100,38 @@ mod tests {
         assert!(confine(large(0x88f80, 0), 6, FENCES, &[monitor]).is_bad());
     }
 
+    /// The QCS6490 CDSP: a 4M window, 0x0a000000-0x0a400000, holds the
+    /// monitor's L2VIC and QTIMER and the guest's own devices (the clock
+    /// controller and the PLL).
+    #[test]
+    fn confine_leaves_the_guest_the_devices_beside_the_monitors() {
+        let l2vic = (0x0a39_0000u64, 0x0a39_1000u64);
+        let qtimer = (0x0a3a_0000u64, 0x0a3a_2000u64);
+        let protected = [l2vic, qtimer];
+        let page = |pa: u64| Translation(0).with_pn((pa >> 12) as u32).with_size(0).with_xwru(0xf);
+
+        // The clock controller, its RCG and the PLL are the guest's.
+        for pa in [0x0a34_0000u64, 0x0a34_1000, 0x0a00_1000] {
+            let t = confine(page(pa), 6, FENCES, &protected);
+            assert!(!t.is_bad(), "{pa:#x}");
+            assert_eq!(t.pn(), (pa >> 12) as u32);
+        }
+        // The monitor's registers are not, down to the last page of each.
+        for pa in [0x0a39_0000u64, 0x0a3a_0000, 0x0a3a_1000] {
+            assert!(confine(page(pa), 6, FENCES, &protected).is_bad(), "{pa:#x}");
+        }
+        // A page of the L2VIC's block that the monitor does not use is the guest's.
+        assert!(!confine(page(0x0a39_1000), 6, FENCES, &protected).is_bad());
+        // A 4M page over all of it is cut down until it holds only the
+        // faulting page, which is clear: the guest does not get the monitor's.
+        let big = Translation(0).with_pn(0x0a340).with_size(5).with_xwru(0xf);
+        let t = confine(big, 6, FENCES, &protected);
+        assert!(!t.is_bad());
+        let (start, stop) = mapped_phys_range(t, 6);
+        assert!(start <= 0x0a34_0000 && 0x0a34_1000 <= stop);
+        assert!(protected.iter().all(|p| stop <= p.0 || start >= p.1));
+    }
+
     #[test]
     fn confine_cuts_a_page_at_a_fence() {
         let t = confine(large(0xfe000, 5), 6, (0, 0xfe000), &[]);

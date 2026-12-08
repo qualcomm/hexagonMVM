@@ -268,7 +268,7 @@ pub extern "C" fn minivm_main(fdt_phys: u64, phys_base: u32) {
     // The L2VIC and QTIMER sit a few pages apart in the subsystem block;
     // one 4M page covers both.
     let dev_pa = plat.ss_base & !0x3f_ffff;
-    let dev_end = plat.qtimer_base + 0x2000;
+    let dev_end = plat.qtimer_base + hwint::QTIMER_SIZE;
     if dev_end - dev_pa > 0x40_0000 {
         fatal(b"subsystem block straddles a 4M boundary", plat.ss_base, 0);
     }
@@ -295,7 +295,6 @@ pub extern "C" fn minivm_main(fdt_phys: u64, phys_base: u32) {
         m.plat = plat;
         m.phys_base = phys_base;
         m.phys_end = phys_end;
-        m.devices_base = dev_pa;
         if plat.jtlb_entries <= mon::FIRST_GUEST_TLB {
             fatal(
                 b"TLB size not reported by the platform",
