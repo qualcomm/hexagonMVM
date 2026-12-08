@@ -16,6 +16,7 @@ use minivm_types::vm::{GSSR_IE, GSSR_UM, VM_VERSION};
 use crate::arch;
 use crate::hwint;
 use crate::mon::{self, Mon, State, VcpuInit, FIRST_GUEST_TLB, MAX_HT};
+use minivm_mem::guestmap::AccessMap;
 
 // Hardware exception causes that are reported to the guest under a
 // different code, or raised by the monitor itself.
@@ -36,7 +37,7 @@ fn guest_event(ctx: *mut ThreadContext, what: &[u8], f: impl FnOnce(&mut Mon, us
         let (ssr, elr) = unsafe { ((*ctx).ssr, (*ctx).elr) };
         crate::fatal(what, ssr, elr);
     }
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     f(&mut m, cpu);
     m.leave(cpu);
 }
@@ -54,6 +55,13 @@ pub extern "C" fn minivm_trap1(ctx: *mut ThreadContext) {
     });
 }
 
+/// The virtual instructions.
+///
+/// vmrte and vmsetie, and a guest's trap0 events, are also handled in
+/// entry.S, before the context is saved and without coming here: they are
+/// what a guest does most. They do exactly what the arms below do, and hand
+/// over to this code whenever the case is not plain (interrupt work pending,
+/// no event vector); change one, change the other.
 fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
     let (r0, r1, r2, r3) = {
         let c = &m.cpus[cpu];
@@ -118,13 +126,15 @@ fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
         13 => m.cpus[cpu].set_r0(crate::cache::vmcache(r0) as u32),
         // vmgettime
         14 => {
-            m.cpus[cpu].ctx.r0100 = m.now().wrapping_add(m.cycle_offset);
-            m.cpus[cpu].ctx.r0302 = m.pktcount;
+            let g = m.guest_of(cpu);
+            m.cpus[cpu].ctx.r0100 = m.now().wrapping_add(m.guests[g].cycle_offset);
+            m.cpus[cpu].ctx.r0302 = m.guests[g].pktcount;
         }
         // vmsettime
         15 => {
-            m.cycle_offset = m.cpus[cpu].ctx.r0100.wrapping_sub(m.now());
-            m.pktcount = m.cpus[cpu].ctx.r0302;
+            let g = m.guest_of(cpu);
+            m.guests[g].cycle_offset = m.cpus[cpu].ctx.r0100.wrapping_sub(m.now());
+            m.guests[g].pktcount = m.cpus[cpu].ctx.r0302;
         }
         // vmwait
         16 => match m.do_work(cpu) {
@@ -143,7 +153,10 @@ fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
         // vmstop
         19 => stop(m, cpu, r0),
         // vmvpid
-        20 => m.cpus[cpu].set_r0(Mon::vpid(cpu).0),
+        20 => {
+            let id = m.vpid(cpu).0;
+            m.cpus[cpu].set_r0(id);
+        }
         // vmsetregs
         21 => {
             let c = &mut m.cpus[cpu].ctx;
@@ -164,7 +177,7 @@ fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
         25 => m.cpus[cpu].set_r0(0),
         // vmgetinfo
         26 => {
-            let v = info(m, r0);
+            let v = info(m, cpu, r0);
             m.cpus[cpu].set_r0(v);
         }
         // Not a virtual instruction: an error event, as for one from user
@@ -175,11 +188,12 @@ fn trap1(m: &mut Mon, cpu: usize, trap: u32) {
 
 /// `vmstart`: a new virtual CPU at `pc`, sharing the caller's address space
 /// and event vector. Returns its id, or -1.
+#[inline(never)]
 fn start(m: &mut Mon, me: usize, pc: u32, sp: u32) -> u32 {
     if pc & 3 != 0 || sp & 7 != 0 {
         return !0;
     }
-    let Some(cpu) = m.free_cpu() else {
+    let Some(cpu) = m.free_cpu(m.guest_of(me)) else {
         return !0;
     };
     let (ssr, usr, ccr, gevb) = {
@@ -208,25 +222,36 @@ fn start(m: &mut Mon, me: usize, pc: u32, sp: u32) -> u32 {
         },
     );
     m.wake(cpu);
-    Mon::vpid(cpu).0
+    m.vpid(cpu).0
 }
 
-/// `vmstop`: the calling virtual CPU is done. When the last one goes, so
-/// does the machine.
+/// `vmstop`: the calling virtual CPU is done. When the last one of its
+/// guest goes, so does the guest: its hardware threads idle for good, and
+/// its interrupt lines go quiet. The other guests carry on, and when the
+/// last guest is gone so is the machine, with the strongest status any
+/// virtual CPU stopped with.
+#[inline(never)]
 fn stop(m: &mut Mon, cpu: usize, status: u32) {
     let asid = Ssr::new(m.cpus[cpu].ctx.ssr).asid() as u32;
     m.asids.dec(asid);
     m.cpus[cpu].state = State::Off;
     m.cancel_timeout(cpu);
-    m.num_cpus -= 1;
     m.stop_reason = m.stop_reason.merge(status);
-    if m.num_cpus == 0 {
+    let g = m.guest_of(cpu);
+    m.guests[g].num_cpus -= 1;
+    if m.guests[g].num_cpus != 0 {
+        return;
+    }
+    m.guests[g].done = true;
+    m.quiesce_lines(g);
+    if m.guests.iter().all(|g| !g.active || g.done) {
         m.begin_shutdown(cpu, m.stop_reason.exit_code());
     }
 }
 
 /// `vmnewmap`: switch the calling virtual CPU to another address space.
 /// For a varadix map, `extra` is the width of the virtual page number.
+#[inline(never)]
 fn newmap(m: &mut Mon, cpu: usize, ptb: u32, ty: u32, invalidate: bool, extra: u32) -> u32 {
     let Some(ty) = u8::try_from(ty).ok().and_then(TranslationType::from_raw) else {
         return !0;
@@ -260,6 +285,7 @@ fn newmap(m: &mut Mon, cpu: usize, ptb: u32, ty: u32, invalidate: bool, extra: u
 
 /// `vmclrmap`: the guest changed the translations of the `bytes` bytes
 /// at `va`.
+#[inline(never)]
 fn clrmap(m: &mut Mon, cpu: usize, va: u32, bytes: u32) {
     let pages = minivm_mem::tlb_fill::pages_spanned(va, bytes);
     if pages == 0 {
@@ -280,7 +306,8 @@ fn clrmap(m: &mut Mon, cpu: usize, va: u32, bytes: u32) {
 }
 
 /// `vmgetinfo`. The codes are those of `minivm_types::info::InfoType`.
-fn info(m: &Mon, code: u32) -> u32 {
+#[inline(never)]
+fn info(m: &Mon, cpu: usize, code: u32) -> u32 {
     let p = &m.plat;
     match code {
         0 => 0, // build id
@@ -305,7 +332,11 @@ fn info(m: &Mon, code: u32) -> u32 {
         16 => p.qtimer_base,
         17 => hwint::TIMER_INT,
         18 => 0, // no kernel error
-        19 => m.hthreads,
+        // A mask of the guest's hardware threads, which it numbers from 0:
+        // however many it has, it sees them as the lowest bits.
+        19 => 1u32
+            .checked_shl(m.guests[m.guest_of(cpu)].num_threads())
+            .map_or(!0, |b| b - 1),
         20 => p.l2tag_size,
         21 | 22 => 0,
         23 => p.cfg_base >> 16,
@@ -329,6 +360,7 @@ fn info(m: &Mon, code: u32) -> u32 {
 }
 
 /// `trap0(#31)`, the hardware configuration call the Linux port makes.
+#[inline(never)]
 fn hwconfig(m: &mut Mon, cpu: usize) -> u32 {
     const EXTBITS: u32 = 3;
     const VLENGTH: u32 = 4;
@@ -362,6 +394,10 @@ fn hwconfig(m: &mut Mon, cpu: usize) -> u32 {
     }
 }
 
+/// `trap0`. A guest's `trap0` is forwarded to it as an event, which entry.S
+/// does by itself unless the guest has no event vector, the call is the
+/// hardware configuration one (trap 31), or it did not come from a virtual
+/// CPU at all; those come here.
 #[no_mangle]
 pub extern "C" fn minivm_trap0(ctx: *mut ThreadContext) {
     let cpu = arch::htid();
@@ -370,7 +406,7 @@ pub extern "C" fn minivm_trap0(ctx: *mut ThreadContext) {
         // already done the work.
         return;
     }
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     let trapno = m.cpus[cpu].ctx.ssr & 0xff;
     if trapno == 31 && m.cpus[cpu].guest_kernel() {
         let ret = hwconfig(&mut m, cpu);
@@ -399,32 +435,28 @@ pub extern "C" fn minivm_error(ctx: *mut ThreadContext) {
     });
 }
 
-struct Fences {
-    lo: u32,
-    hi: u32,
+/// What the translators may see of the guest whose address space is being
+/// walked: the memory it owns, and nothing else.
+struct GuestView<'a> {
+    access: &'a AccessMap,
 }
 
-impl Fences {
-    /// Whether the physical byte range [pa, pa + len) is inside the fences.
-    fn contains(&self, pa: u64, len: u64) -> bool {
-        let lo = (self.lo as u64) << 12;
-        let end = (self.hi as u64 + 1) << 12;
-        pa >= lo && pa.checked_add(len).is_some_and(|e| e <= end)
-    }
-}
-
-impl TranslateCtx for Fences {
+impl TranslateCtx for GuestView<'_> {
     fn translate(&self, input: Translation, info: AsidEntry) -> Translation {
         minivm_mem::translate::translate(self, input, info)
     }
     fn vmblock_guestmap(&self, _vmidx: u8) -> AsidEntry {
         AsidEntry::EMPTY
     }
+    // The translators' own fence is a single range, and a guest's memory is
+    // several, so it is left wide open; `confine` holds every translation
+    // to the guest's real ranges and cuts a large page down to the one that
+    // holds the faulting address, where a fence would refuse it.
     fn vmblock_fence_lo(&self, _vmidx: u8) -> u32 {
-        self.lo
+        0
     }
     fn vmblock_fence_hi(&self, _vmidx: u8) -> u32 {
-        self.hi
+        u32::MAX
     }
     fn tcm_range(&self) -> (u32, u32) {
         (0, 0)
@@ -433,9 +465,13 @@ impl TranslateCtx for Fences {
         (0, 0)
     }
     fn physread_dword(&self, pa: u64) -> u64 {
-        // A paging structure outside the fences reads as an invalid entry,
-        // so a guest cannot make the monitor touch other physical memory.
-        if !self.contains(pa, 8) {
+        // A paging structure outside the guest's own memory reads as an
+        // invalid entry, so a guest cannot make the monitor read other
+        // physical memory, or its devices' registers.
+        if !pa
+            .checked_add(8)
+            .is_some_and(|end| self.access.holds_memory(pa, end))
+        {
             return 0;
         }
         // A page-table walk must not itself miss in the TLB.
@@ -460,15 +496,14 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
         };
         let asid = Ssr::new(ssr).asid() as u32;
         let info = *m.asids.get(asid);
-        let fences = Fences {
-            lo: m.fence_lo,
-            hi: m.fence_hi,
-        };
+        let g = m.guest_of(cpu);
+        let access = m.guests[g].access;
+        let view = GuestView { access: &access };
         let entry = if info.is_empty() {
             0
         } else {
             let mut trans =
-                minivm_mem::translate::translate(&fences, Translation::default_for_va(va), info);
+                minivm_mem::translate::translate(&view, Translation::default_for_va(va), info);
             let arch = m.plat.arch.expect("architecture validated at boot");
             let max_size = arch.max_page_size() as u8;
             if trans.size() > max_size {
@@ -478,14 +513,11 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
             let devices = (m.devices_base as u64, m.devices_base as u64 + 0x40_0000);
             // Reservations keep a cooperative OS allocator away from these
             // pages; this check is the actual guest access-control boundary.
-            // It also holds every translation type to the fences. A large
-            // page that reaches either is cut down to what is clear.
-            trans = minivm_mem::tlb_fill::confine(
-                trans,
-                max_size,
-                (fences.lo, fences.hi),
-                &[monitor, devices],
-            );
+            // It holds every translation type to the guest's own memory and
+            // devices, and keeps the monitor's out of its reach whatever
+            // they were configured to be. A large page that reaches
+            // anything else is cut down to what is clear.
+            trans = minivm_mem::tlb_fill::confine(trans, max_size, &access, &[monitor, devices]);
             // An entry is installed with whatever permissions the guest's
             // mapping has; an access those do not allow then takes a
             // protection exception, which goes to the guest as is.
@@ -526,7 +558,7 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
 pub extern "C" fn minivm_interrupt(ctx: *mut ThreadContext) {
     let cpu = arch::htid();
     let core_int = unsafe { (*ctx).ssr } & 0x1f;
-    let mut m = mon::lock();
+    let mut m = mon::lock_for(cpu);
     hwint::interrupt(&mut m, cpu, core_int);
     m.leave(cpu);
 }

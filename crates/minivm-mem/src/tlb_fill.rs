@@ -5,6 +5,7 @@
 
 //! Conversion of a translation result to the hardware TLB format.
 
+use crate::guestmap::AccessMap;
 use minivm_types::pmap::PAGE_BITS;
 use minivm_types::tlb::{mapped_phys_range, TlbEntry};
 use minivm_types::translate::Translation;
@@ -19,18 +20,18 @@ pub fn tlbfmt_from_translation(
     TlbEntry::from_translation(trans, va, asid as u8, max_page_size, extended_pa).0
 }
 
-/// Confine a translation to the physical fences (page numbers, both
-/// inclusive) and keep it clear of the `protected` byte ranges.
+/// Confine a translation to what the guest may reach (`access`) and keep it
+/// clear of the `protected` byte ranges.
 ///
 /// A large page is only as usable as all of it: one that reaches a
-/// protected range or a fence is cut down, a size at a time, until the
-/// page holding the faulting address is clear of them, so a guest keeps
-/// the memory beside a protected range. Where even that 4K page is
-/// not, the result is `Translation::BAD`.
+/// protected range, or that no single range of `access` holds, is cut down,
+/// a size at a time, until the page holding the faulting address is clear
+/// of them, so a guest keeps the memory beside a protected range. Where even
+/// that 4K page is not, the result is `Translation::BAD`.
 pub fn confine(
     trans: Translation,
     max_size: u8,
-    fences: (u32, u32),
+    access: &AccessMap,
     protected: &[(u64, u64)],
 ) -> Translation {
     if trans.is_bad() {
@@ -41,12 +42,10 @@ pub fn confine(
     } else {
         trans
     };
-    let lo = (fences.0 as u64) << PAGE_BITS;
-    let end = (fences.1 as u64 + 1) << PAGE_BITS;
     loop {
         let (start, stop) = mapped_phys_range(t, max_size);
         let clear =
-            start >= lo && stop <= end && !protected.iter().any(|p| start < p.1 && p.0 < stop);
+            access.permits(start, stop) && !protected.iter().any(|p| start < p.1 && p.0 < stop);
         if clear {
             return t;
         }
@@ -71,7 +70,20 @@ pub fn pages_spanned(va: u32, bytes: u32) -> u64 {
 mod tests {
     use super::*;
 
-    const FENCES: (u32, u32) = (0, 0xf_ffff);
+    /// Everything below 4G, the whole of what a 32-bit guest can name.
+    fn everything() -> AccessMap {
+        let mut m = AccessMap::new();
+        m.add_memory(0, 1 << 32).unwrap();
+        m
+    }
+
+    /// Page numbers `lo..=hi`, as the fences used to be written.
+    fn pages(lo: u64, hi: u64) -> AccessMap {
+        let mut m = AccessMap::new();
+        m.add_memory(lo << PAGE_BITS, (hi + 1) << PAGE_BITS)
+            .unwrap();
+        m
+    }
 
     fn large(pn: u32, size: u8) -> Translation {
         Translation(0).with_pn(pn).with_size(size).with_xwru(0xf)
@@ -80,7 +92,7 @@ mod tests {
     #[test]
     fn confine_keeps_a_clear_page() {
         let t = large(0x88c00, 5);
-        assert_eq!(confine(t, 6, FENCES, &[]), t);
+        assert_eq!(confine(t, 6, &everything(), &[]), t);
     }
 
     #[test]
@@ -88,7 +100,7 @@ mod tests {
         // Monitor image at 0x88f00000; the 4M page [0x88c00000, 0x89000000)
         // is cut until it holds only the faulting page, at 0x88e00000.
         let monitor = (0x88f0_0000u64, 0x8900_0000u64);
-        let t = confine(large(0x88e00, 5), 6, FENCES, &[monitor]);
+        let t = confine(large(0x88e00, 5), 6, &everything(), &[monitor]);
         assert_eq!(t.size(), 4); // 1M: [0x88e00000, 0x88f00000)
         assert_eq!(mapped_phys_range(t, 6), (0x88e0_0000, 0x88f0_0000));
     }
@@ -96,22 +108,40 @@ mod tests {
     #[test]
     fn confine_refuses_the_protected_page_itself() {
         let monitor = (0x88f0_0000u64, 0x8900_0000u64);
-        assert!(confine(large(0x88f00, 5), 6, FENCES, &[monitor]).is_bad());
-        assert!(confine(large(0x88f80, 0), 6, FENCES, &[monitor]).is_bad());
+        assert!(confine(large(0x88f00, 5), 6, &everything(), &[monitor]).is_bad());
+        assert!(confine(large(0x88f80, 0), 6, &everything(), &[monitor]).is_bad());
     }
 
     #[test]
     fn confine_cuts_a_page_at_a_fence() {
-        let t = confine(large(0xfe000, 5), 6, (0, 0xfe000), &[]);
+        let t = confine(large(0xfe000, 5), 6, &pages(0, 0xfe000), &[]);
         assert_eq!(t.size(), 0);
-        assert!(confine(large(0xfe001, 0), 6, (0, 0xfe000), &[]).is_bad());
+        assert!(confine(large(0xfe001, 0), 6, &pages(0, 0xfe000), &[]).is_bad());
         // Below the lower fence, too.
-        assert!(confine(large(0x0ff, 0), 6, (0x100, 0xfe000), &[]).is_bad());
+        assert!(confine(large(0x0ff, 0), 6, &pages(0x100, 0xfe000), &[]).is_bad());
+    }
+
+    #[test]
+    fn confine_cuts_a_large_page_to_the_range_that_holds_it() {
+        // A guest with 1M at 0xb0000000: its 4M identity page there is cut
+        // to the 1M it owns, not refused.
+        let mut access = AccessMap::new();
+        access.add_memory(0xb000_0000, 0xb010_0000).unwrap();
+        let t = confine(large(0xb0000, 5), 6, &access, &[]);
+        assert_eq!(mapped_phys_range(t, 6), (0xb000_0000, 0xb010_0000));
+        // The memory next door belongs to someone else.
+        assert!(confine(large(0xb0100, 0), 6, &access, &[]).is_bad());
+        assert!(confine(large(0xaffff, 0), 6, &access, &[]).is_bad());
+    }
+
+    #[test]
+    fn confine_gives_nothing_to_a_guest_with_no_ranges() {
+        assert!(confine(large(0xa0000, 0), 6, &AccessMap::new(), &[]).is_bad());
     }
 
     #[test]
     fn confine_clamps_to_the_core_page_size() {
-        assert_eq!(confine(large(0x10000, 6), 5, FENCES, &[]).size(), 5);
+        assert_eq!(confine(large(0x10000, 6), 5, &everything(), &[]).size(), 5);
     }
 
     #[test]

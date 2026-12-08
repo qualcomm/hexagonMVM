@@ -37,7 +37,8 @@ use minivm_types::regs::boot_defaults::{THREAD_CCR, THREAD_USR};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use mon::{tlb, va, VcpuInit, MAX_HT};
+use minivm_mem::guestmap::{AccessMap, AddError};
+use mon::{tlb, va, Guest, VcpuInit, LINE_WORDS, MAX_GUESTS, MAX_HT};
 
 core::arch::global_asm!(include_str!("entry.S"));
 core::arch::global_asm!(include_str!("context.S"));
@@ -91,6 +92,37 @@ struct BootInfo {
     /// reservation block to keep it off.
     monitor_exposed: Option<(u64, u64)>,
     caches: cache::DtCaches,
+    /// The guests `/hvm` describes, if it does.
+    guests: [Option<GuestCfg>; MAX_GUESTS],
+    /// What is wrong with `/hvm`, if something is.
+    guests_error: Option<&'static [u8]>,
+}
+
+/// One guest, as `/hvm` describes it.
+///
+/// ```text
+/// hvm {
+///     guest@0 {
+///         hvm,cpus = <0 1>;               // its hardware threads
+///         hvm,entry = <0xa0000000>;       // where it is loaded and entered
+///         hvm,dtb = <0x8a000000>;         // its own device tree, for r0
+///         hvm,memory = <0xa0000000 0x4000000>;   // <base size> pairs
+///         hvm,mmio = <0x10000000 0x1000>;        // <base size> pairs
+///         hvm,interrupts = <47>;          // L2VIC lines
+///     };
+/// };
+/// ```
+///
+/// Every number is one cell, so a physical address below 4G. A guest can map
+/// and interrupt what its node lists, and nothing else; nothing may be in
+/// two guests' nodes.
+#[derive(Clone, Copy)]
+struct GuestCfg {
+    threads: u32,
+    entry: u32,
+    dtb: u32,
+    access: AccessMap,
+    lines: [u32; LINE_WORDS],
 }
 
 /// A property holding one address or size, of one or two cells.
@@ -105,6 +137,95 @@ fn prop_u64(node: &fdt::node::FdtNode, name: &str) -> Option<u64> {
 
 fn prop_u32(node: &fdt::node::FdtNode, name: &str) -> Option<u32> {
     prop_u64(node, name).and_then(|v| u32::try_from(v).ok())
+}
+
+/// The cells of a node's property, or none if it has none.
+fn cells<'a>(node: &fdt::node::FdtNode<'_, 'a>, name: &str) -> impl Iterator<Item = u32> + 'a {
+    let value: &'a [u8] = node.property(name).map_or(&[], |p| p.value);
+    value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_be_bytes(*c))
+}
+
+/// Read a guest's `<base size>` pairs into `add`.
+fn add_ranges(
+    node: &fdt::node::FdtNode,
+    name: &str,
+    mut add: impl FnMut(u64, u64) -> Result<(), AddError>,
+) -> Result<(), &'static [u8]> {
+    let mut cells = cells(node, name);
+    while let Some(base) = cells.next() {
+        let Some(size) = cells.next() else {
+            return Err(b"an hvm range has a base and no size");
+        };
+        let end = base as u64 + size as u64;
+        match add(base as u64, end) {
+            Ok(()) => {}
+            Err(AddError::Empty) => return Err(b"an hvm range is empty"),
+            Err(AddError::Full) => return Err(b"a guest has too many hvm ranges"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_guest(node: &fdt::node::FdtNode) -> Result<GuestCfg, &'static [u8]> {
+    let mut cfg = GuestCfg {
+        threads: 0,
+        entry: 0,
+        dtb: 0,
+        access: AccessMap::new(),
+        lines: [0; LINE_WORDS],
+    };
+    for t in cells(node, "hvm,cpus") {
+        if t >= MAX_HT as u32 {
+            return Err(b"hvm,cpus names a hardware thread the monitor has no room for");
+        }
+        cfg.threads |= 1 << t;
+    }
+    if cfg.threads == 0 {
+        return Err(b"a guest has no hvm,cpus");
+    }
+    cfg.entry = prop_u32(node, "hvm,entry").ok_or(&b"a guest has no hvm,entry"[..])?;
+    cfg.dtb = prop_u32(node, "hvm,dtb").unwrap_or(0);
+    add_ranges(node, "hvm,memory", |s, e| cfg.access.add_memory(s, e))?;
+    add_ranges(node, "hvm,mmio", |s, e| cfg.access.add_mmio(s, e))?;
+    if cfg.access.memory().is_empty() {
+        return Err(b"a guest has no hvm,memory");
+    }
+    for line in cells(node, "hvm,interrupts") {
+        if line >= hwint::L2VIC_LINES {
+            return Err(b"hvm,interrupts names a line the L2VIC does not have");
+        }
+        cfg.lines[(line / 32) as usize] |= 1 << (line % 32);
+    }
+    Ok(cfg)
+}
+
+/// Read the guests of `/hvm`, if there is one.
+fn read_guests(fdt: &fdt::Fdt, info: &mut BootInfo) {
+    let Some(hvm) = fdt.find_node("/hvm") else {
+        return;
+    };
+    let mut n = 0;
+    for node in hvm.children() {
+        if n == MAX_GUESTS {
+            info.guests_error = Some(b"/hvm has more guests than the monitor runs");
+            return;
+        }
+        match parse_guest(&node) {
+            Ok(cfg) => info.guests[n] = Some(cfg),
+            Err(e) => {
+                info.guests_error = Some(e);
+                return;
+            }
+        }
+        n += 1;
+    }
+    if n == 0 {
+        info.guests_error = Some(b"/hvm has no guests");
+    }
 }
 
 /// The ranges of a node's `reg`, as (start, end).
@@ -153,6 +274,8 @@ fn read_fdt(fdt_phys: u64, monitor: (u64, u64)) -> BootInfo {
         guest_entry: None,
         monitor_exposed: None,
         caches: cache::DtCaches::default(),
+        guests: [None; MAX_GUESTS],
+        guests_error: None,
     };
 
     if fdt_phys == 0 || fdt_phys > u32::MAX as u64 || fdt_phys & 3 != 0 {
@@ -201,6 +324,7 @@ fn read_fdt(fdt_phys: u64, monitor: (u64, u64)) -> BootInfo {
             .and_then(|c| prop_u32(&c, "hvm,guest-entry"))
             .or_else(|| fdt.find_node("/memory").and_then(first_reg));
         info.monitor_exposed = find_exposed(&fdt, monitor.0, monitor.1);
+        read_guests(&fdt, &mut info);
         if let Some(cpu) = fdt.find_node("/cpus/cpu@0") {
             info.caches.d_size = prop_u32(&cpu, "d-cache-size");
             info.caches.d_line = prop_u32(&cpu, "d-cache-line-size");
@@ -310,48 +434,185 @@ pub extern "C" fn minivm_main(fdt_phys: u64, phys_base: u32) {
     let hthreads = start_secondaries(plat.thread_mask);
     console::field(b"  hardware threads ", hthreads);
 
-    let entry = boot.guest_entry.unwrap_or(DEFAULT_GUEST_ADDR);
-    if (monitor.0..monitor.1).contains(&(entry as u64)) {
-        fatal(b"guest entry is inside minivm", 0, entry);
-    }
-    if arch::phys_read32(entry as u64) == 0 {
-        fatal(b"no guest image at the load address", 0, entry);
-    }
-    console::field(b"  guest entry     ", entry);
-    console::field(b"  device tree     ", boot.dtb);
+    let (guests, from_hvm) = guest_list(&boot, hthreads);
+    check_guests(
+        &guests,
+        from_hvm,
+        hthreads,
+        monitor,
+        (dev_pa, dev_pa + 0x40_0000),
+    );
 
     let mut m = mon::lock();
     m.hthreads = hthreads;
-    // The guest starts at its load address under an identity map of all of
-    // guest-physical memory, which is what Linux expects of its firmware:
-    // head.S works out PHYS_OFFSET from where it finds itself running.
+    for (g, cfg) in guests.iter().enumerate() {
+        if let Some(cfg) = cfg {
+            start_guest(&mut m, g, cfg);
+        }
+    }
+    console::puts(b"minivm: starting guest\n");
+    console::end_early();
+    m.leave(0);
+}
+
+/// The guests to run: those `/hvm` describes, or, without it, one guest that
+/// has every hardware thread, all of memory and all of the interrupt lines,
+/// loaded where the device tree or the default says. Also says whether they
+/// are from `/hvm`.
+fn guest_list(boot: &BootInfo, hthreads: u32) -> ([Option<GuestCfg>; MAX_GUESTS], bool) {
+    if let Some(error) = boot.guests_error {
+        fatal(error, 0, 0);
+    }
+    if boot.guests.iter().any(Option::is_some) {
+        return (boot.guests, true);
+    }
+    let mut access = AccessMap::new();
+    // Everything the fences used to allow: up to the last 32M of 4G.
+    let _ = access.add_memory(0, (LEGACY_FENCE_HI as u64 + 1) << 12);
+    let mut guests = [None; MAX_GUESTS];
+    guests[0] = Some(GuestCfg {
+        threads: hthreads,
+        entry: boot.guest_entry.unwrap_or(DEFAULT_GUEST_ADDR),
+        dtb: boot.dtb,
+        access,
+        lines: [!0; LINE_WORDS],
+    });
+    (guests, false)
+}
+
+/// The last page of what a guest may map when `/hvm` does not say.
+const LEGACY_FENCE_HI: u32 = 0xFE000;
+
+/// Stop unless the guests are a partition of the machine: threads that
+/// exist, each in one guest; memory, devices and interrupt lines that
+/// belong to one guest each; and nothing that is the monitor's. The single
+/// default guest (`from_hvm` false) spans all of memory on purpose, and is
+/// kept off the monitor's by the translations, not by its ranges.
+fn check_guests(
+    guests: &[Option<GuestCfg>; MAX_GUESTS],
+    from_hvm: bool,
+    hthreads: u32,
+    monitor: (u64, u64),
+    devices: (u32, u32),
+) {
+    use minivm_mem::guestmap::Range;
+    let monitor = Range::new(monitor.0, monitor.1);
+    let devices = Range::new(devices.0 as u64, devices.1 as u64);
+    let mut threads = 0u32;
+    let mut lines = [0u32; LINE_WORDS];
+    for (g, cfg) in guests.iter().enumerate() {
+        let Some(cfg) = cfg else { continue };
+        let tag = g as u32;
+        if cfg.threads & !hthreads != 0 {
+            fatal(
+                b"a guest has a hardware thread that is not running",
+                tag,
+                cfg.threads & !hthreads,
+            );
+        }
+        if cfg.threads & threads != 0 {
+            fatal(
+                b"a hardware thread is in two guests",
+                tag,
+                cfg.threads & threads,
+            );
+        }
+        threads |= cfg.threads;
+        if monitor.contains(cfg.entry as u64, cfg.entry as u64 + 1) {
+            fatal(b"guest entry is inside minivm", tag, cfg.entry);
+        }
+        if !cfg
+            .access
+            .holds_memory(cfg.entry as u64, cfg.entry as u64 + 4)
+        {
+            fatal(b"guest entry is not in the guest's memory", tag, cfg.entry);
+        }
+        if cfg.dtb != 0 && !cfg.access.holds_memory(cfg.dtb as u64, cfg.dtb as u64 + 40) {
+            fatal(
+                b"guest device tree is not in the guest's memory",
+                tag,
+                cfg.dtb,
+            );
+        }
+        if from_hvm && (cfg.access.overlaps_range(&monitor) || cfg.access.overlaps_range(&devices))
+        {
+            fatal(b"a guest's ranges overlap minivm's own", tag, 0);
+        }
+        for (other, o) in guests.iter().enumerate().take(g) {
+            if o.is_some_and(|o| o.access.overlaps(&cfg.access)) {
+                fatal(
+                    b"two guests have memory or devices in common",
+                    tag,
+                    other as u32,
+                );
+            }
+        }
+        for (w, &bits) in cfg.lines.iter().enumerate() {
+            if bits & lines[w] != 0 {
+                fatal(b"an interrupt line is in two guests", tag, bits & lines[w]);
+            }
+            lines[w] |= bits;
+        }
+        if from_hvm
+            && cfg.lines[(hwint::TIMER_LINE / 32) as usize] & (1 << (hwint::TIMER_LINE % 32)) != 0
+        {
+            fatal(
+                b"the timer's interrupt line is minivm's",
+                tag,
+                hwint::TIMER_LINE,
+            );
+        }
+        if arch::phys_read32(cfg.entry as u64) == 0 {
+            fatal(b"no guest image at its entry", tag, cfg.entry);
+        }
+        console::field(b"  guest           ", tag);
+        console::field(b"    threads       ", cfg.threads);
+        console::field(b"    entry         ", cfg.entry);
+        console::field(b"    device tree   ", cfg.dtb);
+    }
+}
+
+/// Make guest `g`: give it its hardware threads and its ranges, and start
+/// its virtual CPU 0 on the lowest of the threads, where it begins at the
+/// entry with its device tree in r0 and an identity map of the memory it
+/// has, which is what Linux expects of its firmware: head.S works out
+/// PHYS_OFFSET from where it finds itself running.
+fn start_guest(m: &mut mon::Mon, g: usize, cfg: &GuestCfg) {
+    let mut guest = Guest::configured(cfg.threads, cfg.access, cfg.lines);
+    guest.active = true;
+    m.guests[g] = guest;
+    for t in (0..MAX_HT).filter(|t| cfg.threads & (1 << t) != 0) {
+        m.cpus[t].guest = g as u8;
+    }
     let identity = OffsetConfig::new(SIZE_4M as u8, CACHE_MEMORY as u8, false, 0xF, 0);
     let Some(asid) = m.asids.inc(
         identity.0,
         TranslationType::Offset,
         false,
         0,
-        mon::VM_IDX,
+        mon::VM_IDX + g as u8,
         |_| {},
     ) else {
-        fatal(b"no ASID for the guest", 0, 0);
+        fatal(b"no ASID for the guest", g as u32, 0);
     };
-    // Linux takes the device tree pointer in r0.
+    let t0 = cfg.threads.trailing_zeros() as usize;
     m.create_vcpu(
-        0,
+        t0,
         VcpuInit {
-            pc: entry,
+            pc: cfg.entry,
             sp: 0,
-            arg: boot.dtb,
+            arg: cfg.dtb,
             asid,
             usr: THREAD_USR,
             ccr: THREAD_CCR,
             gevb: 0,
         },
     );
-    console::puts(b"minivm: starting guest\n");
-    console::end_early();
-    m.leave(0);
+    // This thread, the boot thread, runs its virtual CPU as soon as it
+    // leaves the monitor; any other has to be woken.
+    if t0 != arch::htid() {
+        m.wake(t0);
+    }
 }
 
 /// Hardware threads that have reached `minivm_secondary_main`, for the boot
@@ -359,8 +620,11 @@ pub extern "C" fn minivm_main(fdt_phys: u64, phys_base: u32) {
 /// lock in a loop can keep the others from ever getting it.
 static THREADS_UP: AtomicU32 = AtomicU32::new(1);
 
-/// How long to wait for the other hardware threads to come up.
-const THREAD_START_TIMEOUT_TICKS: u64 = hwint::TIMER_HZ / 10;
+/// How long to wait for the other hardware threads to come up, at most. A
+/// guest that is given a thread that never starts cannot run, so it is better
+/// to wait for a thread on a loaded host than to give up on it early; the wait
+/// ends as soon as they are all up.
+const THREAD_START_TIMEOUT_TICKS: u64 = hwint::TIMER_HZ * 5;
 
 /// Start the other hardware threads and wait for them to reach the idle
 /// loop. Returns the mask of threads that are running, this one included.
@@ -370,11 +634,11 @@ fn start_secondaries(thread_mask: u32) -> u32 {
         return 1;
     }
     unsafe { arch::start_threads(want) };
-    // MODECTL's enable bits show which of them actually exist.
-    let present = arch::modectl() & want;
+    // The configuration table says which threads exist. MODECTL's enable
+    // bits would too, but a thread sets its own a moment after `start`, and
+    // a thread that has not yet would be left out of the wait.
     let deadline = hwint::read_count() + THREAD_START_TIMEOUT_TICKS;
-    while THREADS_UP.load(Ordering::Acquire) & present != present && hwint::read_count() < deadline
-    {
+    while THREADS_UP.load(Ordering::Acquire) & want != want && hwint::read_count() < deadline {
         core::hint::spin_loop();
     }
     THREADS_UP.load(Ordering::Acquire)

@@ -12,7 +12,9 @@
 //! monitor.
 
 use crate::arch::{self, mmio_read, mmio_write};
-use crate::mon::{Mon, IPI_INT, L2_CORE_INT, MAX_HT, PERCPU_INTS, TIME_GUESTINT};
+use crate::mon::{
+    Guest, Mon, IPI_INT, L2_CORE_INT, MAX_GUESTS, MAX_HT, PERCPU_INTS, TIME_GUESTINT,
+};
 use minivm_types::arch::ArchVersion;
 
 // L2VIC registers. Each bitmap has one word per 32 lines.
@@ -23,10 +25,10 @@ const L2VIC_TYPE: u32 = 0x280;
 const L2VIC_STATUS: u32 = 0x380;
 const L2VIC_CLEAR: u32 = 0x400;
 /// Lines the monitor manages.
-const L2VIC_LINES: u32 = 256;
+pub const L2VIC_LINES: u32 = 256;
 
 /// L2VIC line of the QTIMER frame the monitor uses.
-const TIMER_LINE: u32 = 2;
+pub const TIMER_LINE: u32 = 2;
 /// Its physical interrupt number, as `vmgetinfo` reports it.
 pub const TIMER_INT: u32 = 32 + TIMER_LINE;
 
@@ -35,8 +37,6 @@ const QT_CNTFRQ: u32 = 0x000;
 const QT_CNTSR: u32 = 0x004;
 const QT_CNTACR: u32 = 0x040;
 const QT_FRAME: u32 = 0x1000;
-const QTF_CNT_LO: u32 = 0x00;
-const QTF_CNT_HI: u32 = 0x04;
 const QTF_CVAL_LO: u32 = 0x20;
 const QTF_CVAL_HI: u32 = 0x24;
 const QTF_CTL: u32 = 0x2c;
@@ -116,15 +116,7 @@ fn set_match(ticks: u64) {
 }
 
 pub fn read_count() -> u64 {
-    unsafe {
-        loop {
-            let hi = mmio_read(qtimer_frame(QTF_CNT_HI));
-            let lo = mmio_read(qtimer_frame(QTF_CNT_LO));
-            if hi == mmio_read(qtimer_frame(QTF_CNT_HI)) {
-                return ((hi as u64) << 32) | lo as u64;
-            }
-        }
-    }
+    arch::timer_count()
 }
 
 impl Mon {
@@ -177,6 +169,7 @@ impl Mon {
     }
 
     /// `vmtimerop`. Times cross the interface in nanoseconds.
+    #[inline(never)]
     pub fn timerop(&mut self, cpu: usize, op: u32, arg: u64) -> u64 {
         const FOREVER: u64 = !0;
         match op {
@@ -224,7 +217,27 @@ impl Mon {
             ENABLED[(line / 32) as usize] &= !(1 << (line % 32));
             mmio_write(l2vic(L2VIC_ENABLE_CLEAR, line), 1 << (line % 32));
         }
-        self.shint_post(me, 32 + line - PERCPU_INTS);
+        // It goes to the guest that owns it, and to no other. A line that
+        // nobody owns, or whose guest has stopped, has nowhere to go: it
+        // stays off.
+        let owner =
+            (0..MAX_GUESTS).find(|&g| self.guests[g].active && self.guests[g].owns_line(line));
+        if let Some(g) = owner.filter(|&g| !self.guests[g].done) {
+            self.shint_post(me, g, 32 + line - PERCPU_INTS);
+        }
+    }
+
+    /// Switch off the lines of guest `g`, which has stopped: nothing is left
+    /// to take their interrupts.
+    pub fn quiesce_lines(&mut self, g: usize) {
+        for (word, &lines) in self.guests[g].lines.iter().enumerate() {
+            if lines != 0 {
+                unsafe {
+                    ENABLED[word] &= !lines;
+                    mmio_write(L2VIC + L2VIC_ENABLE_CLEAR + word as u32 * 4, lines);
+                }
+            }
+        }
     }
 
     /// Acknowledge core interrupts.
@@ -300,14 +313,22 @@ fn active_line() -> Option<u32> {
     None
 }
 
+/// Whether `guest` may enable virtual interrupt `intno`. A virtual-only
+/// interrupt (below 32) is always its own, and so is the timer's, which does
+/// nothing at the L2VIC (it is the monitor's: see `guest_enabled`); any other
+/// device line must be one the guest owns.
+pub fn may_enable(guest: &Guest, intno: u32) -> bool {
+    intno < 32 || intno - 32 == TIMER_LINE || guest.owns_line(intno - 32)
+}
+
 /// The guest enabled virtual interrupt `intno`: turn its device line back
-/// on. The caller holds the monitor lock.
-pub fn guest_enabled(intno: u32) {
+/// on, if it is one of the guest's. The caller holds the monitor lock.
+pub fn guest_enabled(guest: &Guest, intno: u32) {
     if intno < 32 {
         return;
     }
     let line = intno - 32;
-    if line < L2VIC_LINES && line != TIMER_LINE {
+    if line < L2VIC_LINES && line != TIMER_LINE && guest.owns_line(line) {
         unsafe {
             ENABLED[(line / 32) as usize] |= 1 << (line % 32);
             mmio_write(l2vic(L2VIC_ENABLE_SET, line), 1 << (line % 32));

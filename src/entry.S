@@ -29,6 +29,24 @@
 	.equ SYSCFG_ID, 0x6		/* L1 instruction and data caches */
 	.equ MAX_HTHREADS, 16
 
+/*
+ * ThreadContext offsets and bits the fast paths use; they must match
+ * context.rs (see also context.S).
+ */
+	.equ CTX_VMSTATUS, 12		/* u8: VMWORK, IE, ... */
+	.equ CTX_ID, 16
+	.equ CTX_GEVB, 52
+	.equ CTX_r0706, 168
+	.equ CTX_r0504, 176
+	.equ CTX_r0302, 184
+	.equ VMSTATUS_VMWORK_BIT, 0
+	.equ VMSTATUS_IE_BIT, 7
+	.equ SSR_UM_BIT, 16
+	.equ SSR_GM_BIT, 19
+	.equ GSSR_UM_BIT, 31
+	.equ GSSR_IE_BIT, 30
+	.equ GEVB_TRAP0, 20
+
 	.section .bss
 	.p2align 3
 	.globl minivm_boot_stacks
@@ -85,10 +103,357 @@ _start:
 	jump .Linterrupt		/* 16..31: core interrupts */
 	.endr
 
+/*
+ * The fast paths. Everything else is Rust (see traps.rs); only what a
+ * guest does on its hottest paths is here, because a full save and restore
+ * plus the Rust handler costs several times what these do:
+ *
+ *   vmsetie   Linux and Zephyr call it for every irq-disable/enable pair
+ *             (spin_lock_irqsave, irq_lock), and Linux four times per
+ *             syscall return;
+ *   vmrte     ends every event: syscall, page fault and interrupt;
+ *   trap0     a guest's system call, which the monitor only forwards to
+ *             the guest as an event.
+ *
+ * The rest of the virtual instructions run once at boot, or at most once
+ * per interrupt, and are not worth the assembly.
+ *
+ * A fast path avoids saving and restoring the whole context, and takes care
+ * of the cases that are always simple. Whatever is not simple is handed to
+ * the general path before anything has been changed, so it behaves as if
+ * the fast path were not there.
+ *
+ * Protocol. A fast path is entered with the guest's r0 in SGP0 and the
+ * ThreadContext in r0, as the EVENT macro leaves them. It spills the
+ * registers it uses into their slots in the ThreadContext (r2-r4 always,
+ * r5-r7 if it wants them), puts SSR in r2 and the guest's predicates in
+ * r4, and leaves through .Lfast_exit with SGP0 holding the guest's new r0.
+ * To give up it restores r5-r7 and jumps to .Lslow_trap1 or .Lslow_trap0,
+ * which restore the rest.
+ *
+ * The state a fast path changes is the guest's own (registers, GELR..GBADVA,
+ * ELR, SSR) and its interrupt enable. The enable is a bit in the byte other
+ * threads set VMWORK in, so it is only changed with the monitor lock held
+ * (k0lock), and turning interrupts on takes the lock to look at VMWORK in
+ * the same breath: work for this CPU is left to the general path, which
+ * also delivers it.
+ *
+ * Mind the packets: everything in one reads the registers as they were
+ * before it, predicates read through p3:0 included.
+ */
 .Ltrap0:
-	EVENT minivm_trap0
+	{{
+		crswap(r0, sgp0)
+	}}
+	{{
+		memd(r0+#CTX_r0302) = r3:2
+		memw(r0+#CTX_r0504) = r4
+		r2 = ssr
+	}}
+	{{
+		memd(r0+#CTX_r0706) = r7:6
+		memw(r0+#CTX_r0504+4) = r5
+		r3 = and(r2, #0xff)
+		r4 = p3:0
+	}}
+	{{
+		r5 = memw(r0+#CTX_GEVB)
+		r6 = memw(r0+#CTX_ID)
+		p1 = cmp.eq(r3, #31)
+		p3 = tstbit(r2, #SSR_GM_BIT)
+	}}
+	{{
+		p0 = cmp.eq(r5, #0)
+		p2 = cmp.eq(r6, #0)
+		r7 = memub(r0+#CTX_VMSTATUS)
+	}}
+	{{
+		p0 = or(p0, or(p1, p2))
+		r6 = elr
+	}}
+	{{
+		if (p0) jump .Lslow_trap0
+		r5 = add(r5, #GEVB_TRAP0)
+		p2 = tstbit(r7, #VMSTATUS_IE_BIT)
+	}}
+	/*
+	 * Deliver the event (Cpu::vm_event) here. r3 is the cause, r5 the
+	 * vector, r6 the return address; p3 is set if the guest was in kernel
+	 * mode and p2 if its interrupts were on. GBADVA is 0 for a trap0.
+	 */
+	{{
+		elr = r5
+		r5 = #0
+		r7 = r3
+		if (p3) jump .Lt0_kernel
+	}}
+	/* From user mode: switch to the guest kernel's stack and mode. */
+	{{
+		g3 = r5
+		r7 = setbit(r7, #GSSR_UM_BIT)
+	}}
+	{{
+		r5 = g2
+		r2 = setbit(r2, #SSR_GM_BIT)
+	}}
+	{{
+		g2 = r29
+		r29 = r5
+		jump .Lt0_ie
+	}}
+.Lt0_kernel:
+	{{
+		g3 = r5
+	}}
+.Lt0_ie:
+	{{
+		if (!p2) jump .Lt0_done
+	}}
+	/* Its interrupts were on: now they are off. */
+	{{
+		k0lock
+	}}
+	{{
+		r5 = memub(r0+#CTX_VMSTATUS)
+		r7 = setbit(r7, #GSSR_IE_BIT)
+	}}
+	{{
+		r5 = clrbit(r5, #VMSTATUS_IE_BIT)
+	}}
+	{{
+		memb(r0+#CTX_VMSTATUS) = r5
+	}}
+	{{
+		k0unlock
+	}}
+.Lt0_done:
+	{{
+		g1:0 = r7:6
+		jump .Lfast_exit
+	}}
+
+/* Not a case for the fast path: undo it and go through Rust. */
+.Lslow_trap0:
+	{{
+		p3:0 = r4
+		r4 = memw(r0+#CTX_r0504)
+		r5 = memw(r0+#CTX_r0504+4)
+	}}
+	{{
+		r3:2 = memd(r0+#CTX_r0302)
+		r7:6 = memd(r0+#CTX_r0706)
+	}}
+	{{
+		memd(r0+#88) = r31:30
+		call minivm_context_save
+	}}
+	r0 = sgp0
+	call minivm_trap0
+	jump minivm_context_restore_rte
+
+
+/*
+ * trap1: the virtual instructions. vmrte and vmsetie are handled here,
+ * with a handful of registers and no call into the monitor proper;
+ * everything else (and anything unusual about those two) takes the general
+ * path through minivm_trap1.
+ */
 .Ltrap1:
-	EVENT minivm_trap1
+	{{
+		crswap(r0, sgp0)
+	}}
+	{{
+		memd(r0+#CTX_r0302) = r3:2
+		memw(r0+#CTX_r0504) = r4
+		r2 = ssr
+	}}
+	{{
+		r3 = and(r2, #0xff)
+		r4 = p3:0
+	}}
+	{{
+		r3 = add(##.Lfast_trap1_tab, asl(r3, #2))
+		p0 = tstbit(r2, #SSR_GM_BIT)
+	}}
+	{{
+		if (p0) jumpr r3
+	}}
+
+/* Not (or no longer) a fast case: save everything and go to Rust. */
+.Lslow_trap1:
+	{{
+		p3:0 = r4
+		r4 = memw(r0+#CTX_r0504)
+	}}
+	{{
+		r3:2 = memd(r0+#CTX_r0302)
+		memd(r0+#88) = r31:30
+		call minivm_context_save
+	}}
+	r0 = sgp0
+	call minivm_trap1
+	jump minivm_context_restore_rte
+
+/* Return to the guest: SGP0 is its r0, r2 the entry SSR, r4 its predicates,
+   and r5-r7 were spilled. */
+.Lfast_exit:
+	{{
+		r2 = setbit(r2, #SSR_UM_BIT)
+		p3:0 = r4
+		r4 = memw(r0+#CTX_r0504)
+		r5 = memw(r0+#CTX_r0504+4)
+	}}
+	{{
+		ssr = r2
+		r3:2 = memd(r0+#CTX_r0302)
+		r7:6 = memd(r0+#CTX_r0706)
+	}}
+	{{
+		crswap(r0, sgp0)
+		rte
+	}}
+
+/*
+ * vmsetie. r3 is the new state, r6 the old one. Turning interrupts off
+ * cannot lose a wake-up, but turning them on must not race with someone
+ * posting an interrupt to this CPU: both look at each other's flag under
+ * the monitor lock. If work is flagged, the general path takes it.
+ */
+.Lft1_setie:
+	{{
+		memd(r0+#CTX_r0706) = r7:6
+		memw(r0+#CTX_r0504+4) = r5
+		r3 = sgp0
+	}}
+	{{
+		r5 = memub(r0+#CTX_VMSTATUS)
+	}}
+	{{
+		r3 = and(r3, #1)
+		r6 = extractu(r5, #1, #VMSTATUS_IE_BIT)
+	}}
+	{{
+		p0 = cmp.eq(r3, r6)
+		if (p0.new) jump:nt .Lft1_setie_same
+		p1 = cmp.eq(r3, #1)
+	}}
+	{{
+		k0lock
+	}}
+	{{
+		r5 = memub(r0+#CTX_VMSTATUS)
+	}}
+	{{
+		p0 = tstbit(r5, #VMSTATUS_VMWORK_BIT)
+		r7 = r5
+	}}
+	{{
+		p0 = and(p0, p1)
+	}}
+	{{
+		if (p0) jump .Lft1_setie_bail
+		r5 = insert(r3, #1, #VMSTATUS_IE_BIT)
+	}}
+	{{
+		memb(r0+#CTX_VMSTATUS) = r5
+	}}
+	{{
+		k0unlock
+	}}
+.Lft1_setie_same:
+	{{
+		sgp0 = r6
+		jump .Lfast_exit
+	}}
+.Lft1_setie_bail:
+	{{
+		k0unlock
+	}}
+	{{
+		r7:6 = memd(r0+#CTX_r0706)
+		r5 = memw(r0+#CTX_r0504+4)
+		jump .Lslow_trap1
+	}}
+
+/*
+ * vmrte: back from an event. The guest's GSSR says whether to return to
+ * user mode (switching stacks) and whether to turn its interrupts on, which
+ * as for vmsetie is left to the general path if work is flagged.
+ */
+.Lft1_rte:
+	{{
+		memd(r0+#CTX_r0706) = r7:6
+		memw(r0+#CTX_r0504+4) = r5
+		r3 = g1
+	}}
+	{{
+		p1 = tstbit(r3, #GSSR_IE_BIT)
+		p2 = tstbit(r3, #GSSR_UM_BIT)
+	}}
+	{{
+		r6 = g0
+		if (p1) jump .Lft1_rte_ie
+	}}
+.Lft1_rte_go:
+	{{
+		elr = r6
+		if (!p2) jump .Lft1_rte_kernel
+	}}
+	{{
+		r5 = g2
+		r2 = clrbit(r2, #SSR_GM_BIT)
+	}}
+	{{
+		g2 = r29
+		r29 = r5
+	}}
+.Lft1_rte_kernel:
+	{{
+		jump .Lfast_exit
+	}}
+.Lft1_rte_ie:
+	{{
+		k0lock
+	}}
+	{{
+		r5 = memub(r0+#CTX_VMSTATUS)
+	}}
+	{{
+		p0 = tstbit(r5, #VMSTATUS_IE_BIT)
+		p3 = tstbit(r5, #VMSTATUS_VMWORK_BIT)
+	}}
+	{{
+		if (p0) jump .Lft1_rte_unlock
+	}}
+	{{
+		if (p3) jump .Lft1_setie_bail
+		r5 = setbit(r5, #VMSTATUS_IE_BIT)
+	}}
+	{{
+		memb(r0+#CTX_VMSTATUS) = r5
+	}}
+.Lft1_rte_unlock:
+	{{
+		k0unlock
+	}}
+	{{
+		jump .Lft1_rte_go
+	}}
+
+	.p2align 2
+.Lfast_trap1_tab:
+	.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+	.if \n == 1
+	jump .Lft1_rte
+	.elseif \n == 3
+	jump .Lft1_setie
+	.else
+	jump .Lslow_trap1
+	.endif
+	.endr
+	.rept 224
+	jump .Lslow_trap1
+	.endr
 .Lerror:
 	EVENT minivm_error
 .Ltlbmiss:

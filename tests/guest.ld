@@ -8,6 +8,10 @@
  */
 ENTRY(_start)
 
+/* Where the guest is loaded. A test with more than one guest links the
+   others elsewhere with --defsym=GUEST_BASE_ADDR. */
+GUEST_BASE = DEFINED(GUEST_BASE_ADDR) ? GUEST_BASE_ADDR : 0xa0000000;
+
 /*
  * The MMU tests build 4M-page PTEs per section, so each user section must
  * live in its own 4M region. .user_data2 must sit exactly 1M above
@@ -15,7 +19,7 @@ ENTRY(_start)
  * of 1M pages (l2_pt[0] = user_data, l2_pt[1] = user_data2).
  */
 SECTIONS {
-    . = 0xa0000000;
+    . = GUEST_BASE;
     .start          : { *(.start) }
     .text           : { *(.text) }
     .rodata         : { *(.rodata*) }

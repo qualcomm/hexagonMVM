@@ -25,6 +25,12 @@ minivm-mem = { path = "crates/minivm-mem" }
 minivm-types = { path = "crates/minivm-types" }
 fdt = { version = "0.1", default-features = false }
 
+[features]
+# Let the guest read the cycle counters and the PMU (SSR.CE and SSR.PE), as
+# hexagon-hypervisor's guests can. Only the trap latency benchmark
+# (tests/bench) wants it.
+guest-counters = []
+
 [profile.release]
 opt-level = "s"
 lto = true

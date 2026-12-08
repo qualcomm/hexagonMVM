@@ -29,7 +29,7 @@ GUEST_CFLAGS := --no-default-config --target=hexagon -mcpu=hexagonv73 -nostdlib 
 	-fuse-ld=lld -T tests/guest.ld
 
 .PHONY: minivm minivm-debug guest-tests sim-guest-tests linux-boot \
-	clean-guest-tests deps check unit-tests
+	clean-guest-tests deps check unit-tests trap-bench
 
 minivm:
 	$(if $(MINIVM_LOAD_ADDR),MINIVM_LOAD_ADDR=$(MINIVM_LOAD_ADDR)) \
@@ -39,7 +39,7 @@ minivm-debug:
 	$(if $(MINIVM_LOAD_ADDR),MINIVM_LOAD_ADDR=$(MINIVM_LOAD_ADDR)) \
 		$(CARGO_BUILD)
 
-guest-tests: $(addprefix $(BUILD_DIR)/, $(addsuffix .pass, $(GUEST_TESTS) $(HVM_TESTS)))
+guest-tests: $(addprefix $(BUILD_DIR)/, $(addsuffix .pass, $(GUEST_TESTS) $(HVM_TESTS) multi_guest))
 	@echo "All guest tests passed."
 
 $(BUILD_DIR):
@@ -56,6 +56,42 @@ $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf
 	$(OBJCOPY) -O binary $< $@
 
 .PRECIOUS: $(BUILD_DIR)/%.elf $(BUILD_DIR)/%.bin $(BUILD_DIR)/%.sim.elf
+
+# Two guests at once, side by side: tests/mg_guest.S built for each, at its
+# own address, and a device tree (tests/multi_guest.dts) that gives each its
+# own threads, memory and interrupt line. Guest B waits a good while before
+# it reports, to outlive guest A.
+DTC ?= dtc
+MG_COMMON := -I.
+$(BUILD_DIR)/mg_a.elf: tests/mg_guest.S hexagon_vm.h tests/guest.ld | $(BUILD_DIR)
+	$(CLANG) $(GUEST_CFLAGS) $(MG_COMMON) -DPASS_STR='"PASS A\n"' -DFAIL_STR='"FAIL A\n"' \
+		-DMY_VMIDX=2 -DMY_BASE=0xa0000000 -DOTHER_BASE=0xb0000000 -DOTHER_VMIDX=3 \
+		-DMY_INT=72 -DOTHER_INT=73 -DDELAY=1 -o $@ $<
+$(BUILD_DIR)/mg_b.elf: tests/mg_guest.S hexagon_vm.h tests/guest.ld | $(BUILD_DIR)
+	$(CLANG) $(GUEST_CFLAGS) -Wl,--defsym=GUEST_BASE_ADDR=0xb0000000 -I. \
+		-DPASS_STR='"PASS B\n"' -DFAIL_STR='"FAIL B\n"' \
+		-DMY_VMIDX=3 -DMY_BASE=0xb0000000 -DOTHER_BASE=0xa0000000 -DOTHER_VMIDX=2 \
+		-DMY_INT=73 -DOTHER_INT=72 -DDELAY=30000000 -o $@ $<
+$(BUILD_DIR)/multi_guest.dtb: tests/multi_guest.dts | $(BUILD_DIR)
+	$(DTC) -q -I dts -O dtb -o $@ $<
+$(BUILD_DIR)/multi_guest.pass: $(BUILD_DIR)/mg_a.bin $(BUILD_DIR)/mg_b.bin \
+		$(BUILD_DIR)/multi_guest.dtb $(MINIVM)
+	@echo "  TEST multi_guest"
+	@timeout 120 $(QEMU) -M virt -bios none -nographic \
+		-dtb $(BUILD_DIR)/multi_guest.dtb \
+		-kernel $(MINIVM) \
+		-device "loader,addr=0xa0000000,file=$(BUILD_DIR)/mg_a.bin" \
+		-device "loader,addr=0xb0000000,file=$(BUILD_DIR)/mg_b.bin" \
+		< /dev/null > $(BUILD_DIR)/multi_guest.log 2>&1; rc=$$?; \
+	if [ $$rc = 0 ] && grep -q "^PASS A" $(BUILD_DIR)/multi_guest.log \
+		&& grep -q "^PASS B" $(BUILD_DIR)/multi_guest.log \
+		&& ! grep -q "FAIL" $(BUILD_DIR)/multi_guest.log; then \
+		echo "  PASS multi_guest"; \
+		touch $@; \
+	else \
+		echo "  FAIL multi_guest (status $$rc; see $(BUILD_DIR)/multi_guest.log)"; \
+		exit 1; \
+	fi
 
 # Run a single test: minivm as the machine's kernel, the guest loaded where
 # minivm looks for one when there is no device tree to say otherwise.
@@ -112,6 +148,30 @@ $(BUILD_DIR)/%.simpass: $(BUILD_DIR)/%.sim.elf $(BUILD_DIR)/q6ss.cfg
 		echo "  FAIL $* (status $$rc, see $(BUILD_DIR)/$*.sim.log)"; \
 		exit 1; \
 	fi
+
+# Trap latency: tests/bench/trap_bench.c, a guest that times each virtual
+# instruction on the core's pcycle counter, on hexagon-sim's cycle-accurate
+# --timing mode. The guest reads the counter itself, so minivm is built with
+# the guest-counters feature (apart from the normal build, in its own target
+# directory). tests/bench/h2.sh runs the same guest on hexagon-hypervisor.
+TRAP_BENCH_DIR     := target/trap-bench
+TRAP_BENCH_MINIVM  := $(TRAP_BENCH_DIR)/hexagon-unknown-none-elf/release/minivm
+TRAP_BENCH_ARCH    ?= v81
+TRAP_BENCH_SIM     := $(HEXAGON_SIM) -m$(TRAP_BENCH_ARCH) --timing --simulated_returnval \
+	--buspenalty 50 --v2p_translation 1 --subsystem_base 0xfe28 \
+	--cosim_file $(BUILD_DIR)/q6ss.cfg
+
+$(BUILD_DIR)/trap_bench.elf: tests/bench/trap_bench.c $(HVM_RUNTIME) tests/hvm/hvm.h tests/guest.ld | $(BUILD_DIR)
+	$(CLANG) $(GUEST_CFLAGS) -ffreestanding -fno-builtin -O1 -G0 \
+		-o $@ $(HVM_RUNTIME) $<
+
+trap-bench: $(BUILD_DIR)/trap_bench.bin $(BUILD_DIR)/q6ss.cfg
+	$(CARGO_BUILD) --release --features guest-counters --target-dir $(TRAP_BENCH_DIR)
+	$(PYTHON) scripts/add_segment.py $(TRAP_BENCH_MINIVM) $< 0xa0000000 \
+		$(BUILD_DIR)/trap_bench.sim.elf
+	@script -qfec "$(TRAP_BENCH_SIM) $(BUILD_DIR)/trap_bench.sim.elf" /dev/null \
+		< /dev/null > $(BUILD_DIR)/trap_bench.log 2>&1; \
+	grep -E "^(BENCH|PASS|FAIL)" $(BUILD_DIR)/trap_bench.log
 
 # Boot Linux on the QCS6490 CDSP machine with minivm as firmware, log in on
 # the console, check the CPU count and power off. KERNEL and INITRD are the

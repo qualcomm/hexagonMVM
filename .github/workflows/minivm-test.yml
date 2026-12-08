@@ -19,6 +19,7 @@ jobs:
         run: |
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends zstd \
+                device-tree-compiler \
                 libaio1 libasound2 libcurl3-gnutls libfdt1 libglib2.0-0 \
                 libibverbs1 libiscsi7 libjack-jackd2-0 libpixman-1-0 \
                 libpulse0 librdmacm1 libslirp0 libsndio7.0 libssh-4 \
