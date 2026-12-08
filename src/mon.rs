@@ -237,8 +237,6 @@ pub struct Mon {
     pub phys_base: u32,
     /// Where it ends.
     pub phys_end: u32,
-    /// Physical 4 MiB window containing monitor-owned interrupt/timer MMIO.
-    pub devices_base: u32,
     /// Guest-physical page range the VM may map.
     pub fence_lo: u32,
     pub fence_hi: u32,
@@ -396,7 +394,6 @@ impl Mon {
             plat: Platform::empty(),
             phys_base: 0,
             phys_end: 0,
-            devices_base: 0,
             fence_lo: 0,
             fence_hi: 0xFE000,
             next_ticks: !0,

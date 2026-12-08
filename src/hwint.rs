@@ -24,6 +24,9 @@ const L2VIC_STATUS: u32 = 0x380;
 const L2VIC_CLEAR: u32 = 0x400;
 /// Lines the monitor manages.
 const L2VIC_LINES: u32 = 256;
+/// The part of the L2VIC the monitor uses, from its base: the registers above
+/// end at `L2VIC_CLEAR` for the last bank, 0x41c, so one page.
+pub const L2VIC_SIZE: u32 = 0x1000;
 
 /// L2VIC line of the QTIMER frame the monitor uses.
 const TIMER_LINE: u32 = 2;
@@ -40,6 +43,10 @@ const QTF_CNT_HI: u32 = 0x04;
 const QTF_CVAL_LO: u32 = 0x20;
 const QTF_CVAL_HI: u32 = 0x24;
 const QTF_CTL: u32 = 0x2c;
+
+/// The part of the QTIMER the monitor uses, from its base: the control block
+/// and the one frame at `QT_FRAME`, two pages.
+pub const QTIMER_SIZE: u32 = 0x2000;
 
 pub const TIMER_HZ: u64 = 19_200_000;
 pub const NS_PER_TICK: u64 = 52;

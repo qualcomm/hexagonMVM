@@ -475,7 +475,18 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
                 trans = trans.with_size(max_size);
             }
             let monitor = (m.phys_base as u64, m.phys_end as u64);
-            let devices = (m.devices_base as u64, m.devices_base as u64 + 0x40_0000);
+            // Only the registers the monitor uses: the 4M page it maps them
+            // with covers other devices of the subsystem block, which are the
+            // guest's (the QCS6490's clock controller, for instance, is at
+            // 0x0a340000, below its L2VIC at 0x0a390000).
+            let l2vic = (
+                m.plat.l2vic_base as u64,
+                m.plat.l2vic_base as u64 + hwint::L2VIC_SIZE as u64,
+            );
+            let qtimer = (
+                m.plat.qtimer_base as u64,
+                m.plat.qtimer_base as u64 + hwint::QTIMER_SIZE as u64,
+            );
             // Reservations keep a cooperative OS allocator away from these
             // pages; this check is the actual guest access-control boundary.
             // It also holds every translation type to the fences. A large
@@ -484,7 +495,7 @@ pub extern "C" fn minivm_tlbmiss(ctx: *mut ThreadContext) {
                 trans,
                 max_size,
                 (fences.lo, fences.hi),
-                &[monitor, devices],
+                &[monitor, l2vic, qtimer],
             );
             // An entry is installed with whatever permissions the guest's
             // mapping has; an access those do not allow then takes a
