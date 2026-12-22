@@ -145,7 +145,11 @@ pub fn discover() -> Platform {
     p.hvx_vec_log_length = cfg_word(p.cfg_base, cfg::HVX_VEC_LOG_LENGTH);
     p.l2line_size = cfg_word(p.cfg_base, cfg::L2LINE_SIZE);
     p.l2tag_size = cfg_word(p.cfg_base, cfg::L2TAG_SIZE);
-    p.l1d_size_kb = cfg_word(p.cfg_base, cfg::L1D_SIZE_KB);
+    // v65-v67 tables end before this entry; reading past the end resets
+    // the subsystem.
+    if p.arch.is_some_and(|a| a >= ArchVersion::V68) {
+        p.l1d_size_kb = cfg_word(p.cfg_base, cfg::L1D_SIZE_KB);
+    }
 
     p
 }
