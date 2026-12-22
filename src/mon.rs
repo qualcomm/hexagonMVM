@@ -716,8 +716,11 @@ impl Mon {
         c.ctx.r0100 = init.arg as u64;
         // EX keeps the restore path privileged until its `rte`. The core's
         // own interrupt enable stays on for as long as the guest runs: the
-        // guest's interrupt enable is virtual (VMSTATUS_IE).
+        // guest's interrupt enable is virtual (VMSTATUS_IE). CE and PE let
+        // the guest read UPCYCLE, UTIMER and the PMU, which read zero without.
         c.ctx.ssr = ((init.asid << Ssr::ASID_SHIFT) & Ssr::ASID_MASK)
+            | (1 << Ssr::BADVA_CE_BIT)
+            | (1 << Ssr::BADVA_PE_BIT)
             | (1 << Ssr::EX_BIT)
             | (1 << Ssr::UM_BIT)
             | (1 << Ssr::GUEST_BIT)
