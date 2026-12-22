@@ -28,6 +28,8 @@
 	.equ BOOT_STACK_SIZE, 16384
 	.equ SYSCFG_ID, 0x6		/* L1 instruction and data caches */
 	.equ MAX_HTHREADS, 16
+	.equ SSR_CE, 1 << 23		/* UPCYCLE and UTIMER readable */
+	.equ SSR_PE, 1 << 24		/* PMU readable */
 
 	.section .bss
 	.p2align 3
@@ -111,8 +113,9 @@ _start:
 	r18 = add(pc, ##_start@PCREL)
 
 	/* Out of exception mode: hexagon-sim, for one, enters with SSR.EX
-	   set, and the boot path traps (semihosting). */
-	r2 = #0
+	   set, and the boot path traps (semihosting). CE and PE: without
+	   them UTIMER and the PMU read zero. */
+	r2 = ##(SSR_CE | SSR_PE)
 	ssr = r2
 	isync
 
