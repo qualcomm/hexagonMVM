@@ -27,6 +27,11 @@
 
 /* ---- Control register reads ---- */
 
+	FUNC minivm_rd_vid
+	r0 = vid
+	jumpr r31
+	ENDFUNC minivm_rd_vid
+
 	FUNC minivm_rd_ipendad
 	r0 = s20
 	jumpr r31

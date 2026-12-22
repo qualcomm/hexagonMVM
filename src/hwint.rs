@@ -16,10 +16,12 @@ use crate::mon::{Mon, IPI_INT, L2_CORE_INT, MAX_HT, PERCPU_INTS, TIME_GUESTINT};
 use minivm_types::arch::ArchVersion;
 
 // L2VIC registers. Each bitmap has one word per 32 lines.
-const L2VIC_VID: u32 = 0x000;
+/// Line number field of the VID register.
+const L2VIC_VID_MASK: u32 = 0x3ff;
 const L2VIC_ENABLE_CLEAR: u32 = 0x180;
 const L2VIC_ENABLE_SET: u32 = 0x200;
 const L2VIC_TYPE: u32 = 0x280;
+const L2VIC_POLARITY: u32 = 0x300;
 const L2VIC_STATUS: u32 = 0x380;
 const L2VIC_CLEAR: u32 = 0x400;
 /// Lines the monitor manages.
@@ -60,7 +62,21 @@ static mut QTIMER: u32 = 0;
 /// Interrupt-register layout of the boot core, set before secondary threads run.
 static mut INTERRUPT_ARCH: Option<ArchVersion> = None;
 /// Lines currently enabled at the L2VIC. Guarded by the monitor lock.
-static mut ENABLED: [u32; (L2VIC_LINES / 32) as usize] = [0; (L2VIC_LINES / 32) as usize];
+static mut ENABLED: LineSet = [0; (L2VIC_LINES / 32) as usize];
+
+/// One bit per L2VIC line.
+pub type LineSet = [u32; (L2VIC_LINES / 32) as usize];
+
+/// Add `line` to `set`, if it is one the monitor manages.
+pub fn add_line(set: &mut LineSet, line: u32) {
+    if line < L2VIC_LINES {
+        set[(line / 32) as usize] |= 1 << (line % 32);
+    }
+}
+
+fn is_enabled(line: u32) -> bool {
+    unsafe { ENABLED[(line / 32) as usize] & (1 << (line % 32)) != 0 }
+}
 
 fn l2vic(reg: u32, line: u32) -> u32 {
     unsafe { L2VIC + reg + (line / 32) * 4 }
@@ -70,22 +86,24 @@ fn qtimer_frame(reg: u32) -> u32 {
     unsafe { QTIMER + QT_FRAME + reg }
 }
 
-/// Bring up the interrupt controller and the timer.
+/// Bring up the interrupt controller and the timer. Lines in `level` are
+/// level triggered, the others edge triggered.
 ///
 /// # Safety
 /// The device window must be mapped at these addresses, and no other thread
 /// may be running yet.
-pub unsafe fn init(l2vic_va: u32, qtimer_va: u32, arch: Option<ArchVersion>) {
+pub unsafe fn init(l2vic_va: u32, qtimer_va: u32, arch: Option<ArchVersion>, level: &LineSet) {
     L2VIC = l2vic_va;
     QTIMER = qtimer_va;
     INTERRUPT_ARCH = arch;
 
-    // Every line off, nothing active, level triggered. The guest turns its
-    // lines on as it claims them.
+    // Every line off and nothing active; active high or on a rising edge.
+    // The guest turns its lines on as it claims them.
     for line in (0..L2VIC_LINES).step_by(32) {
         mmio_write(l2vic(L2VIC_ENABLE_CLEAR, line), !0);
+        mmio_write(l2vic(L2VIC_TYPE, line), !level[(line / 32) as usize]);
+        mmio_write(l2vic(L2VIC_POLARITY, line), 0);
         mmio_write(l2vic(L2VIC_CLEAR, line), !0);
-        mmio_write(l2vic(L2VIC_TYPE, line), 0);
     }
 
     mmio_write(QTIMER + QT_CNTSR, !0);
@@ -111,6 +129,11 @@ pub unsafe fn init_thread(cpu: usize) {
     let state = arch::interrupt_state(INTERRUPT_ARCH);
     arch::cswi(state.pending);
     arch::ciad(state.auto_disable);
+    // The L2VIC is not reset with the core and may still wait for the
+    // acknowledge of a line presented before the reset: give it one.
+    if cpu == 0 {
+        arch::ciad(1 << L2_CORE_INT);
+    }
 }
 
 fn set_match(ticks: u64) {
@@ -218,9 +241,8 @@ impl Mon {
     fn service_line(&mut self, me: usize, line: u32) {
         if line == TIMER_LINE {
             self.timer_interrupt(me);
-            // The L2VIC turns a line off when it delivers it (QEMU's model
-            // does not); the timer's compare value has moved on, so turn it
-            // back on.
+            // The L2VIC turns an edge line off when it delivers it; the
+            // timer's compare value has moved on, so turn it back on.
             unsafe { mmio_write(l2vic(L2VIC_ENABLE_SET, TIMER_LINE), 1 << TIMER_LINE) };
             return;
         }
@@ -261,7 +283,15 @@ impl Mon {
     /// line already serviced by another thread. That is fine. Where only
     /// the L2VIC's `ciad` acknowledges, all of this is merely unnecessary.
     pub fn ack(&mut self, me: usize, mask: u32) {
-        if let Some(line) = active_line() {
+        // The L2VIC's interrupt names its line in VID. An edge line shows
+        // nowhere else once presented. A device line another thread has
+        // serviced is off, and VID still naming it is stale.
+        let presented = if mask & (1 << L2_CORE_INT) != 0 {
+            presented_line().filter(|&line| is_enabled(line))
+        } else {
+            None
+        };
+        if let Some(line) = presented.or_else(active_line) {
             self.service_line(me, line);
             unsafe { arch::ciad(mask) };
             return;
@@ -290,12 +320,22 @@ impl Mon {
     }
 }
 
+/// The line VID names, if it is one the monitor manages.
+fn presented_line() -> Option<u32> {
+    extern "C" {
+        fn minivm_rd_vid() -> u32;
+    }
+    let vid = unsafe { minivm_rd_vid() } & L2VIC_VID_MASK;
+    (vid < L2VIC_LINES).then_some(vid)
+}
+
 /// The line the L2VIC is presenting to the core, if any.
 fn active_line() -> Option<u32> {
     unsafe {
-        let vid = mmio_read(L2VIC + L2VIC_VID) & 0x3ff;
-        if vid < L2VIC_LINES && mmio_read(l2vic(L2VIC_STATUS, vid)) & (1 << (vid % 32)) != 0 {
-            return Some(vid);
+        if let Some(vid) = presented_line() {
+            if mmio_read(l2vic(L2VIC_STATUS, vid)) & (1 << (vid % 32)) != 0 {
+                return Some(vid);
+            }
         }
         for line in (0..L2VIC_LINES).step_by(32) {
             let status = mmio_read(l2vic(L2VIC_STATUS, line));
