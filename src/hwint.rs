@@ -23,9 +23,9 @@ const L2VIC_TYPE: u32 = 0x280;
 const L2VIC_STATUS: u32 = 0x380;
 const L2VIC_CLEAR: u32 = 0x400;
 /// Lines the monitor manages.
-const L2VIC_LINES: u32 = 256;
+const L2VIC_LINES: u32 = 512;
 /// The part of the L2VIC the monitor uses, from its base: the registers above
-/// end at `L2VIC_CLEAR` for the last bank, 0x41c, so one page.
+/// end at `L2VIC_CLEAR` for the last bank, 0x43c, so one page.
 pub const L2VIC_SIZE: u32 = 0x1000;
 
 /// L2VIC line of the QTIMER frame the monitor uses.

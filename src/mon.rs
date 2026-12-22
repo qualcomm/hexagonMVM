@@ -40,8 +40,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const MAX_HT: usize = 16;
 /// Interrupts 0..16 are private to each virtual CPU; the rest are shared.
 pub const PERCPU_INTS: u32 = 16;
-/// Shared interrupts: 288 device lines and 32 more.
-pub const SHARED_INTS: u32 = 320;
+/// Shared interrupts: 16 more per-VM ones, then 512 device lines from 32,
+/// in whole words.
+pub const SHARED_INTS: u32 = 544;
 const SH_WORDS: usize = (SHARED_INTS as usize) / 32;
 /// The per-CPU interrupt a `vmtimerop` timeout arrives on.
 pub const TIME_GUESTINT: u32 = 12;
