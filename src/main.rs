@@ -87,6 +87,8 @@ struct BootInfo {
     /// reservation block to keep it off.
     monitor_exposed: Option<(u64, u64)>,
     caches: cache::DtCaches,
+    /// L2VIC lines to make level triggered: `/chosen/hvm,l2vic-level-lines`.
+    level_lines: hwint::LineSet,
 }
 
 /// A property holding one address or size, of one or two cells.
@@ -149,6 +151,7 @@ fn read_fdt(fdt_phys: u64, monitor: (u64, u64)) -> BootInfo {
         guest_entry: None,
         monitor_exposed: None,
         caches: cache::DtCaches::default(),
+        level_lines: hwint::LineSet::default(),
     };
 
     if fdt_phys == 0 || fdt_phys > u32::MAX as u64 || fdt_phys & 3 != 0 {
@@ -196,6 +199,14 @@ fn read_fdt(fdt_phys: u64, monitor: (u64, u64)) -> BootInfo {
             .find_node("/chosen")
             .and_then(|c| prop_u32(&c, "hvm,guest-entry"))
             .or_else(|| fdt.find_node("/memory").and_then(first_reg));
+        if let Some(lines) =
+            fdt.find_node("/chosen").and_then(|c| c.property("hvm,l2vic-level-lines"))
+        {
+            for cell in lines.value.chunks_exact(4) {
+                let line = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+                hwint::add_line(&mut info.level_lines, line);
+            }
+        }
         info.monitor_exposed = find_exposed(&fdt, monitor.0, monitor.1);
         if let Some(cpu) = fdt.find_node("/cpus/cpu@0") {
             info.caches.d_size = prop_u32(&cpu, "d-cache-size");
@@ -277,6 +288,7 @@ pub extern "C" fn minivm_main(fdt_phys: u64, phys_base: u32) {
             va::DEVICES + (plat.l2vic_base - dev_pa),
             va::DEVICES + (plat.qtimer_base - dev_pa),
             plat.arch,
+            &boot.level_lines,
         );
         hwint::init_thread(0);
         // Interrupts on, pcycle counter and PMU running, and the

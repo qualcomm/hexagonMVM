@@ -72,6 +72,7 @@ the device tree only has to say what that cannot:
 | Where | What |
 |-------|------|
 | `/chosen/hvm,guest-entry` | Physical address the guest image is loaded and entered at. Without it, the start of the first `/memory` node; without a device tree, `0xa0000000`. |
+| `/chosen/hvm,l2vic-level-lines` | L2VIC lines to configure level triggered, active high, one cell each. The others are edge triggered, on a rising edge. |
 | `/reserved-memory`, or a memory reservation | Must cover minivm's own image if any `/memory` node does, or minivm stops: the guest would take that memory for its own. |
 | `/cpus/cpu@0`: `d-cache-size`, `d-cache-line-size`, `d-cache-sets` | L1 data cache geometry, which the by-index cache operations need. Without them, a default geometry (8 ways, 32-byte index steps), grown to the size the config table gives. |
 | `next-level-cache` of `/cpus/cpu@0`: `cache-size` | L2 size, used only when the config table does not give one. |
