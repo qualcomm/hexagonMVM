@@ -24,8 +24,8 @@ impl Ssr {
     pub const BADVA_V0_BIT: u32 = 20;
     pub const BADVA_V1_BIT: u32 = 21;
     pub const BADVA_BVS_BIT: u32 = 22;
-    pub const BADVA_CE_BIT: u32 = 23;
-    pub const BADVA_PE_BIT: u32 = 24;
+    pub const CE_BIT: u32 = 23;
+    pub const PE_BIT: u32 = 24;
     pub const BP_BIT: u32 = 25;
     pub const XE2_BIT: u32 = 26;
     pub const XA_SHIFT: u32 = 27;
